@@ -37,7 +37,7 @@ admin_awaiting_amount = {}  # {admin_id: req_id}
 services_cache = {"data": None, "timestamp": 0}
 CACHE_TTL = 600
 _cache_lock = threading.Lock()
-MAX_BUTTONS = 25
+MAX_BUTTONS = 8
 
 MIN_DEPOSIT = 0.05
 
@@ -370,7 +370,7 @@ def category_handler(message: types.Message):
         except (ValueError, TypeError):
             continue
 
-        name = str(item.get("name", "خدمة"))[:50]
+        name = str(item.get("name", "خدمة"))[:25]
         srv_id = item.get("service", item.get("id"))
         if srv_id is None:
             continue
