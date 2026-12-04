@@ -1,12 +1,15 @@
 import os
 import threading
 import time
+import uuid
 import telebot
 from telebot import types
 import requests
 
 BOT_TOKEN = "9293423863:AAGo3O8Fta4YFM6UaX_o5g8VEyEEGpADCG0"
-API_URL = "https://tg-store-bot-production.up.railway.app/api/v2"
+API_URL = os.getenv(
+    "NUMBERS_API_URL", "https://tg-store-bot-production.up.railway.app/api/v2"
+).strip()
 API_KEY = os.getenv("NUMBERS_API_KEY", "").strip()
 
 ADMIN_ID = 9039181421
@@ -24,7 +27,9 @@ mandatory_channels = [
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-users_db = {}  # {user_id: {"balance": 0.0, "banned": False, "subscriptions": []}}
+users_db = {}           # {user_id: {"balance": 0.0, "banned": False, "subscriptions": []}}
+pending_deposits = {}   # {req_id: {"user_id": int, "method": str, "proof_text": str, "photo_id": str | None, "status": str}}
+admin_awaiting_amount = {}  # {admin_id: req_id}
 
 # كاش مؤقت للخدمات لتسريع الاستجابة (600 ثانية = 10 دقائق)
 services_cache = {"data": None, "timestamp": 0}
@@ -153,15 +158,23 @@ def calc_price(base_price: float, category_text: str = "", service_name: str = "
 
 
 def call_api(action: str, params: dict = None) -> dict:
+    if not API_KEY:
+        print("API Warning: NUMBERS_API_KEY is empty!")
+        return {"error": "مفتاح API غير مضبوط (NUMBERS_API_KEY)"}
+
     payload = {"key": API_KEY, "action": action}
     if params:
         payload.update(params)
     try:
-        resp = requests.post(API_URL, data=payload, timeout=5)
+        resp = requests.post(API_URL, data=payload, timeout=3)
+        resp.raise_for_status()
         return resp.json()
+    except requests.Timeout:
+        print(f"API Timeout ({action})")
+        return {"error": "انتهت مهلة الاتصال بالسيرفر"}
     except Exception as e:
         print(f"API Error ({action}): {e}")
-        return {"error": "Connection error"}
+        return {"error": "السيرفر الخارجي بطيء أو تعذر الاتصال به حالياً"}
 
 
 def get_cached_services(force_refresh: bool = False):
@@ -328,7 +341,8 @@ def category_handler(message: types.Message):
 
     data = get_cached_services()
     if isinstance(data, dict) and "error" in data:
-        bot.edit_message_text("⚠️ تعذر الاتصال بمزود الخدمة حالياً.", message.chat.id, wait_msg.message_id)
+        err_detail = data.get("error", "تعذر الاتصال بمزود الخدمة حالياً.")
+        bot.edit_message_text(f"⚠️ {err_detail}", message.chat.id, wait_msg.message_id)
         return
 
     if not isinstance(data, list):
@@ -428,6 +442,7 @@ def handle_purchase(call: types.CallbackQuery):
         bot.send_message(call.message.chat.id, f"⚠️ {err_msg}")
 
 
+# --- شحن الرصيد وإرسال إثبات التحويل للأدمن ---
 def _payments_keyboard() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     buttons = [
@@ -436,6 +451,79 @@ def _payments_keyboard() -> types.InlineKeyboardMarkup:
     ]
     kb.add(*buttons)
     return kb
+
+
+def _handle_deposit_proof(message: types.Message, method_key: str):
+    user = message.from_user
+    user_id = user.id
+    if is_banned(user_id):
+        return
+
+    method_title = PAYMENT_METHODS.get(method_key, {}).get("title", method_key)
+    photo_id = None
+    proof_text = ""
+
+    if message.content_type == "photo" and message.photo:
+        photo_id = message.photo[-1].file_id
+        proof_text = (message.caption or "").strip()
+    elif message.content_type == "text":
+        proof_text = (message.text or "").strip()
+    else:
+        msg = bot.reply_to(
+            message,
+            "⚠️ أرسل <b>صورة سكرين</b> للتحويل أو <b>هاش/رقم العملية (TxID)</b> فقط:",
+        )
+        bot.register_next_step_handler(msg, _handle_deposit_proof, method_key)
+        return
+
+    if not photo_id and not proof_text:
+        msg = bot.reply_to(
+            message,
+            "⚠️ يرجى إرسال صورة السكرين أو كتابة هاش العملية:",
+        )
+        bot.register_next_step_handler(msg, _handle_deposit_proof, method_key)
+        return
+
+    req_id = uuid.uuid4().hex[:8]
+    pending_deposits[req_id] = {
+        "user_id": user_id,
+        "method": method_title,
+        "proof_text": proof_text if proof_text else "غير مرفق نص",
+        "photo_id": photo_id,
+        "status": "pending",
+    }
+
+    bot.reply_to(
+        message,
+        "📩 <b>تم إرسال إثبات التحويل إلى الأدمن بنجاح!</b>\n"
+        f"🆔 رقم الطلب: <code>{req_id}</code>\n"
+        "⏳ سيتم مراجعته وإضافة الرصيد لحسابك فور التأكيد.",
+    )
+
+    username_str = f"@{user.username}" if user.username else "لا يوجد"
+    first_name = (user.first_name or "مستخدم").replace("<", "").replace(">", "")
+    admin_caption = (
+        "💳 <b>طلب شحن رصيد جديد!</b>\n\n"
+        f"🆔 طلب رقم: <code>{req_id}</code>\n"
+        f"👤 المستخدم: <b>{first_name}</b> ({username_str})\n"
+        f"🔢 المعرف (ID): <code>{user_id}</code>\n"
+        f"💰 الوسيلة: <b>{method_title}</b>\n"
+        f"🔗 الهاش / التفاصيل: <code>{proof_text if proof_text else 'مرفق في الصورة'}</code>"
+    )
+
+    admin_kb = types.InlineKeyboardMarkup(row_width=2)
+    admin_kb.add(
+        types.InlineKeyboardButton("✅ تأكيد الشحن", callback_data=f"dep_ok_{req_id}"),
+        types.InlineKeyboardButton("❌ رفض الشحن", callback_data=f"dep_no_{req_id}"),
+    )
+
+    try:
+        if photo_id:
+            bot.send_photo(ADMIN_ID, photo_id, caption=admin_caption, reply_markup=admin_kb)
+        else:
+            bot.send_message(ADMIN_ID, admin_caption, reply_markup=admin_kb)
+    except Exception as e:
+        print(f"Failed to send deposit request to admin: {e}")
 
 
 @bot.message_handler(func=lambda m: m.text == "💳 شحن الرصيد")
@@ -447,7 +535,7 @@ def deposit(message: types.Message):
         message.chat.id,
         "💳 <b>اختر وسيلة الشحن المناسبة لك:</b>\n"
         f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n\n"
-        "📌 بعد التحويل، أرسل صورة الإيصال أو رقم العملية (TxID) للأدمن لتأكيد وإضافة الرصيد.",
+        "📌 بعد اختيار الوسيلة وإتمام التحويل، أرسل سكرين التحويل وهاش العملية.",
         reply_markup=_payments_keyboard(),
     )
 
@@ -466,21 +554,129 @@ def handle_payment_method(call: types.CallbackQuery):
     text = (
         f"<b>{method['title']}</b>\n\n"
         f"{method['details']}\n\n"
-        "📌 بعد إتمام التحويل، أرسل إثبات الدفع (صورة أو TxID) للأدمن ليتم شحن حسابك فوراً."
+        "📸 <b>الآن أرسل صورة سكرين بالتحويل وهاش/رقم العملية في رسالة واحدة أو متتالية:</b>"
     )
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+    sent = bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+    bot.register_next_step_handler(sent, _handle_deposit_proof, method_key)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "back_to_payments")
 def back_to_payments(call: types.CallbackQuery):
+    bot.clear_step_handler_by_chat_id(call.message.chat.id)
     bot.edit_message_text(
         "💳 <b>اختر وسيلة الشحن المناسبة لك:</b>\n"
         f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n\n"
-        "📌 بعد التحويل، أرسل صورة الإيصال أو رقم العملية (TxID) للأدمن لتأكيد وإضافة الرصيد.",
+        "📌 بعد التحويل، أرسل صورة الإيصال أو هاش العملية لتأكيد وإضافة الرصيد.",
         call.message.chat.id,
         call.message.message_id,
         reply_markup=_payments_keyboard(),
     )
+
+
+def _admin_finalize_deposit_amount(message: types.Message):
+    admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        return
+
+    req_id = admin_awaiting_amount.get(admin_id)
+    if not req_id or req_id not in pending_deposits:
+        bot.reply_to(message, "⚠️ لا يوجد طلب شحن قيد التأكيد حالياً.")
+        return
+
+    req = pending_deposits[req_id]
+    if req.get("status") != "pending":
+        admin_awaiting_amount.pop(admin_id, None)
+        bot.reply_to(message, "⚠️ تم معالجة هذا الطلب مسبقاً.")
+        return
+
+    try:
+        amount = float(message.text.strip())
+        if amount <= 0:
+            raise ValueError()
+    except Exception:
+        msg = bot.reply_to(message, "❌ أرسل مبلغاً صحيحاً أكبر من 0 مثل: <code>1.50</code>")
+        bot.register_next_step_handler(msg, _admin_finalize_deposit_amount)
+        return
+
+    target_user_id = req["user_id"]
+    user = get_user(target_user_id)
+    user["balance"] = round(user["balance"] + amount, 2)
+    req["status"] = "approved"
+    admin_awaiting_amount.pop(admin_id, None)
+
+    bot.reply_to(
+        message,
+        f"✅ تم تأكيد الشحن وإضافة <b>${amount:.2f}</b> لحساب المستخدم <code>{target_user_id}</code>.",
+    )
+    try:
+        bot.send_message(
+            target_user_id,
+            "✅ <b>تم تأكيد شحن رصيدك بنجاح!</b>\n"
+            f"💵 المبلغ المضاف: <b>${amount:.2f}</b>\n"
+            f"💰 رصيدك الحالي: <b>${user['balance']:.2f}</b>",
+        )
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("dep_"))
+def handle_admin_deposit_decision(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "غير مصرح لك", show_alert=True)
+        return
+
+    data = call.data
+    if data.startswith("dep_ok_"):
+        req_id = data.replace("dep_ok_", "", 1)
+        req = pending_deposits.get(req_id)
+        if not req or req.get("status") != "pending":
+            bot.answer_callback_query(call.id, "الطلب غير متاح أو تم التعامل معه", show_alert=True)
+            return
+
+        admin_awaiting_amount[call.from_user.id] = req_id
+        bot.answer_callback_query(call.id, "اكتب المبلغ المراد إضافته")
+        msg = bot.send_message(
+            call.message.chat.id,
+            f"💵 أرسل المبلغ بالدولار المراد إضافته للطلب <code>{req_id}</code> (المستخدم <code>{req['user_id']}</code>):",
+        )
+        bot.register_next_step_handler(msg, _admin_finalize_deposit_amount)
+
+    elif data.startswith("dep_no_"):
+        req_id = data.replace("dep_no_", "", 1)
+        req = pending_deposits.get(req_id)
+        if not req or req.get("status") != "pending":
+            bot.answer_callback_query(call.id, "الطلب غير متاح أو تم التعامل معه", show_alert=True)
+            return
+
+        req["status"] = "rejected"
+        target_user_id = req["user_id"]
+        bot.answer_callback_query(call.id, "تم رفض طلب الشحن")
+
+        try:
+            if call.message.content_type == "photo":
+                bot.edit_message_caption(
+                    (call.message.caption or "") + "\n\n❌ <b>تم رفض الطلب</b>",
+                    call.message.chat.id,
+                    call.message.message_id,
+                )
+            else:
+                bot.edit_message_text(
+                    (call.message.text or "") + "\n\n❌ <b>تم رفض الطلب</b>",
+                    call.message.chat.id,
+                    call.message.message_id,
+                )
+        except Exception:
+            pass
+
+        try:
+            bot.send_message(
+                target_user_id,
+                "❌ <b>تم رفض طلب شحن الرصيد.</b>\n"
+                f"🆔 رقم الطلب: <code>{req_id}</code>\n"
+                "تأكد من صحة السكرين أو هاش العملية وأعد المحاولة أو تواصل مع الإدارة.",
+            )
+        except Exception:
+            pass
 
 
 @bot.message_handler(func=lambda m: m.text == "👤 حسابي")
@@ -519,8 +715,12 @@ def back_to_main(message: types.Message):
 
 @bot.message_handler(func=lambda m: m.text == "🔄 تحديث كاش الخدمات" and is_admin(m.from_user.id))
 def refresh_cache_handler(message: types.Message):
-    get_cached_services(force_refresh=True)
-    bot.reply_to(message, "✅ تم تحديث كاش الخدمات من السيرفر.")
+    data = get_cached_services(force_refresh=True)
+    if isinstance(data, list):
+        bot.reply_to(message, f"✅ تم تحديث كاش الخدمات بنجاح (عدد الخدمات: <b>{len(data)}</b>).")
+    else:
+        err = data.get("error", "تعذر التحديث") if isinstance(data, dict) else "تعذر التحديث"
+        bot.reply_to(message, f"⚠️ {err}")
 
 
 # 1) إضافة رصيد
