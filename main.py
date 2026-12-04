@@ -6,7 +6,9 @@ import telebot
 from telebot import types
 import requests
 
-BOT_TOKEN = "9293423863:AAGo3O8Fta4YFM6UaX_o5g8VEyEEGpADCG0"
+BOT_TOKEN = os.getenv(
+    "BOT_TOKEN", "9293423863:AAGkfmurKfw0M-LT-rN4R_qc3j8AAGDrhvQ"
+).strip()
 API_URL = os.getenv(
     "NUMBERS_API_URL", "https://tg-store-bot-production.up.railway.app/api/v2"
 ).strip()
@@ -886,5 +888,9 @@ def ask_broadcast(message: types.Message):
 
 if __name__ == "__main__":
     print("Bot is running...")
+    try:
+        bot.remove_webhook()
+    except Exception as e:
+        print(f"Webhook remove warning: {e}")
     threading.Thread(target=_background_cache_loop, daemon=True).start()
-    bot.infinity_polling(skip_pending=True)
+    bot.infinity_polling(skip_pending=True, timeout=10, long_polling_timeout=20)
