@@ -32,17 +32,21 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 users_db = {}                  # {user_id: {"balance": 0.0, "banned": False, "subscriptions": []}}
 pending_deposits = {}          # {req_id: {"user_id": int, "method": str, "proof_text": str, "photo_id": str | None, "status": str}}
 admin_awaiting_amount = {}     # {admin_id: req_id}
-awaiting_input = {}            # {user_id: {"service_id": str, "category_text": str, "price": float, "service_name": str, "mode": str, "prompt_msg_id": int}}
+awaiting_input = {}            # {user_id: dict}
 orders_meta = {}               # {str(order_id): {"user": types.User, "service_name": str, "price": float}}
-notified_completed_orders = set()  # لتجنب تكرار إشعار اكتمال نفس الطلب
+notified_completed_orders = set()
 
-# كاش مؤقت للخدمات لتسريع الاستجابة (600 ثانية = 10 دقائق)
+# كاش مؤقت للخدمات (600 ثانية = 10 دقائق)
 services_cache = {"data": None, "timestamp": 0}
 CACHE_TTL = 600
 _cache_lock = threading.Lock()
-MAX_BUTTONS = 8
+MAX_BUTTONS = 15
 
 MIN_DEPOSIT = 0.05
+
+# لو عايز السعر يظهر كما هو من الـ API بالضبط، خلّي ADD_PROFIT = False
+# ولو عايز تضيف هامش ربح فوق السعر الحقيقي، خلّي ADD_PROFIT = True
+ADD_PROFIT = False
 
 CATEGORIES = [
     "🛒 حسابات تيليجرام جاهزة",
@@ -51,15 +55,17 @@ CATEGORIES = [
     "⭐ اشتراكات VIP",
     "🌟 نجوم تيليجرام",
     "🚀 خدمات الرشق",
+    "📦 جميع الخدمات",
 ]
 
 CATEGORY_KEYWORDS = {
-    "🛒 حسابات تيليجرام جاهزة": ["account", "ready", "حساب", "جاهز", "number", "رقم"],
+    "🛒 حسابات تيليجرام جاهزة": ["account", "ready", "حساب", "جاهز", "number", "رقم", "telegram account"],
     "🔑 جلسات تيليجرام": ["session", "tdata", "string", "جلسة", "جلسات"],
-    "💬 شحن تطبيقات الدردشة": ["chat apps", "whatsapp", "bigo", "chamet", "haki", "hawa", "hiya", "likee", "ahlan", "شات", "دردشة"],
+    "💬 شحن تطبيقات الدردشة": ["chat apps", "whatsapp", "bigo", "chamet", "haki", "hawa", "hiya", "likee", "ahlan", "شات", "دردشة", "top-up"],
     "⭐ اشتراكات VIP": ["subscriptions", "vip", "premium", "اشتراك", "اشتراكات", "بريميوم"],
     "🌟 نجوم تيليجرام": ["star", "stars", "نجمة", "نجوم"],
     "🚀 خدمات الرشق": ["followers", "subscribers", "views", "likes", "comments", "reactions", "members", "boost", "رشق"],
+    "📦 جميع الخدمات": [],
 }
 
 PAYMENT_METHODS = {
@@ -169,18 +175,30 @@ def check_mandatory_sub(user_id: int) -> bool:
     return True
 
 
+def format_price(val: float) -> str:
+    if val == 0:
+        return "$0.00"
+    if val < 0.01:
+        return f"${val:.4f}".rstrip("0").rstrip(".")
+    return f"${val:.2f}"
+
+
 def calc_price(base_price: float, category_text: str = "") -> float:
     base = float(base_price)
+    if not ADD_PROFIT:
+        return round(base, 6)
     if "الرشق" in category_text or "رشق" in category_text:
-        return round(base + 0.03, 2)
+        return round(base + 0.03, 4)
     if "النجوم" in category_text or "نجوم" in category_text:
-        return round(base + 0.07, 2)
+        return round(base + 0.07, 4)
     if any(word in category_text for word in ["حساب", "جلسة", "شات", "دردشة"]):
-        return round(base + 0.05, 2)
-    return round(base + 0.10, 2)
+        return round(base + 0.05, 4)
+    return round(base + 0.10, 4)
 
 
 def matches_category(item: dict, category_text: str) -> bool:
+    if category_text == "📦 جميع الخدمات":
+        return True
     keywords = CATEGORY_KEYWORDS.get(category_text, [])
     if not keywords:
         return True
@@ -199,11 +217,24 @@ def detect_input_mode(category_text: str, service_name: str):
     return None
 
 
-def format_short_name(name: str, max_len: int = 26) -> str:
+def format_button_label(name: str, price: float, max_len: int = 34) -> str:
     clean = " ".join(str(name or "خدمة").split())
-    if len(clean) <= max_len:
-        return clean
-    return clean[: max_len - 1].rstrip() + "…"
+    price_str = format_price(price)
+    suffix = f" — {price_str}"
+    allowed_name_len = max(8, max_len - len(suffix))
+    if len(clean) > allowed_name_len:
+        clean = clean[: allowed_name_len - 1].rstrip() + "…"
+    return f"{clean}{suffix}"
+
+
+def _extract_services_list(raw):
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for key in ("services", "data", "items", "result"):
+            if isinstance(raw.get(key), list):
+                return raw[key]
+    return None
 
 
 def call_api(action: str, params: dict = None):
@@ -215,7 +246,7 @@ def call_api(action: str, params: dict = None):
     if params:
         payload.update(params)
     try:
-        resp = requests.post(API_URL, data=payload, timeout=10)
+        resp = requests.post(API_URL, data=payload, timeout=12)
         resp.raise_for_status()
         return resp.json()
     except requests.Timeout:
@@ -238,15 +269,17 @@ def get_cached_services(force_refresh: bool = False, allow_live_fetch: bool = Tr
         with _cache_lock:
             return services_cache["data"]
 
-    data = call_api("services")
+    raw = call_api("services")
+    parsed = _extract_services_list(raw)
+
     with _cache_lock:
-        if isinstance(data, list):
-            services_cache["data"] = data
+        if isinstance(parsed, list):
+            services_cache["data"] = parsed
             services_cache["timestamp"] = now
-            return data
+            return parsed
         if services_cache["data"] is not None:
             return services_cache["data"]
-        return data
+        return raw
 
 
 def _background_cache_loop():
@@ -306,7 +339,7 @@ def notify_completed_order(user: types.User, service_name: str, order_id, price:
         f"👤 العميل: <b>{first_name}</b> (<code>{masked_id}</code>)\n"
         f"🛒 الخدمة: <b>{service_name}</b>\n"
         f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
-        f"💵 القيمة: <b>${price:.2f}</b>{extra_info}\n"
+        f"💵 القيمة: <b>{format_price(price)}</b>{extra_info}\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"📢 {MAIN_CHANNEL}"
     )
@@ -331,9 +364,10 @@ def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
         types.KeyboardButton("🚀 خدمات الرشق"),
     )
     kb.add(
+        types.KeyboardButton("📦 جميع الخدمات"),
         types.KeyboardButton("💳 شحن الرصيد"),
-        types.KeyboardButton("👤 حسابي"),
     )
+    kb.add(types.KeyboardButton("👤 حسابي"))
     if is_admin(user_id):
         kb.add(types.KeyboardButton("🛠 لوحة الإدارة"))
     return kb
@@ -421,7 +455,7 @@ def _execute_order(
     if user["balance"] < price:
         bot.send_message(
             chat_id,
-            f"❌ <b>رصيدك غير كافٍ</b> (المتوفر: <code>${user['balance']:.2f}</code> / المطلوب: <code>${price:.2f}</code>).",
+            f"❌ <b>رصيدك غير كافٍ</b> (المتوفر: <code>{format_price(user['balance'])}</code> / المطلوب: <code>{format_price(price)}</code>).",
         )
         return
 
@@ -436,7 +470,7 @@ def _execute_order(
     api_res = call_api("add", params)
 
     if isinstance(api_res, dict) and api_res.get("order") and not api_res.get("error"):
-        user["balance"] = round(user["balance"] - price, 2)
+        user["balance"] = round(user["balance"] - price, 4)
         order_id = api_res["order"]
 
         orders_meta[str(order_id)] = {
@@ -446,7 +480,7 @@ def _execute_order(
         }
 
         extra_info = ""
-        for k in ("status", "phone", "code", "password", "number", "otp", "account", "session"):
+        for k in ("status", "phone", "code", "password", "number", "otp", "account", "session", "charge"):
             if api_res.get(k):
                 extra_info += f"\n🔑 <b>{k}</b>: <code>{api_res[k]}</code>"
 
@@ -458,8 +492,8 @@ def _execute_order(
             "━━━━━━━━━━━━━━━━━━\n"
             f"🛒 الخدمة: <b>{service_name}</b>\n"
             f"🆔 رقم الطلب: <code>#{order_id}</code>{extra_info}\n"
-            f"💵 المبلغ المخصوم: <b>${price:.2f}</b>\n"
-            f"💰 رصيدك المتبقي: <b>${user['balance']:.2f}</b>"
+            f"💵 المبلغ المخصوم: <b>{format_price(price)}</b>\n"
+            f"💰 رصيدك المتبقي: <b>{format_price(user['balance'])}</b>"
         )
         try:
             bot.edit_message_text(msg_body, chat_id, message_id, reply_markup=reply_kb)
@@ -476,7 +510,7 @@ def _execute_order(
         )
         bot.send_message(
             chat_id,
-            f"⚠️ <b>{err_msg}</b>\n💰 رصيدك لم يتأثر: <b>${user['balance']:.2f}</b>",
+            f"⚠️ <b>{err_msg}</b>\n💰 رصيدك لم يتأثر: <b>{format_price(user['balance'])}</b>",
         )
 
 
@@ -528,7 +562,7 @@ def start(message: types.Message):
         f"✨ <b>أهلاً بك يا {first_name} في Flash Number</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
-        f"💰 رصيدك الحالي: <b>${bal:.2f}</b>\n"
+        f"💰 رصيدك الحالي: <b>{format_price(bal)}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "اختر القسم المطلوب من القائمة بالأسفل 👇"
     )
@@ -542,16 +576,13 @@ def category_handler(message: types.Message):
 
     category_text = message.text or ""
     cat_idx = CATEGORIES.index(category_text)
-    wait_msg = bot.send_message(message.chat.id, "⏳ <b>جاري تحميل قائمة الخدمات...</b>")
+    wait_msg = bot.send_message(message.chat.id, "⏳ <b>جاري جلب الخدمات الحقيقية من المزود...</b>")
 
-    data = get_cached_services(allow_live_fetch=False)
+    data = get_cached_services(allow_live_fetch=True)
     if not isinstance(data, list):
-        threading.Thread(
-            target=lambda: get_cached_services(force_refresh=True, allow_live_fetch=True),
-            daemon=True,
-        ).start()
+        err_detail = data.get("error", "تعذر جلب الخدمات من API") if isinstance(data, dict) else "تعذر جلب الخدمات من API"
         bot.edit_message_text(
-            "🔄 <b>يتم تحديث الخدمات في الخلفية الآن...</b>\nأعد الضغط على القسم بعد ثوانٍ أو استخدم «🔄 تحديث كاش الخدمات».",
+            f"⚠️ <b>{err_detail}</b>\nتأكد من ضبط <code>NUMBERS_API_KEY</code> وصحة الاتصال بالسيرفر.",
             message.chat.id,
             wait_msg.message_id,
         )
@@ -561,6 +592,7 @@ def category_handler(message: types.Message):
 
     kb = types.InlineKeyboardMarkup(row_width=1)
     found = 0
+    details_lines = []
 
     for item in filtered:
         if found >= MAX_BUTTONS:
@@ -570,20 +602,26 @@ def category_handler(message: types.Message):
         except (ValueError, TypeError):
             continue
 
-        raw_name = str(item.get("name", "خدمة"))
-        short_name = format_short_name(raw_name, max_len=26)
+        raw_name = " ".join(str(item.get("name", "خدمة")).split())
         srv_id = item.get("service", item.get("id"))
         if srv_id is None:
             continue
 
         final_price = calc_price(base_price, category_text=category_text)
-        btn_text = f"{short_name} — ${final_price:.2f}"
+        btn_text = format_button_label(raw_name, final_price, max_len=34)
         cb_data = f"buy|{cat_idx}|{srv_id}"
         if len(cb_data.encode("utf-8")) > 64:
             continue
 
         kb.add(types.InlineKeyboardButton(btn_text, callback_data=cb_data))
         found += 1
+
+        min_q = item.get("min")
+        max_q = item.get("max")
+        limits = ""
+        if min_q is not None and max_q is not None:
+            limits = f" | <code>{min_q}..{max_q}</code>"
+        details_lines.append(f"• <b>{raw_name}</b> (#{srv_id}) — <code>{format_price(final_price)}</code>{limits}")
 
     if found == 0:
         bot.edit_message_text(
@@ -592,8 +630,12 @@ def category_handler(message: types.Message):
             wait_msg.message_id,
         )
     else:
+        preview_text = "\n".join(details_lines[:6])
         bot.edit_message_text(
-            f"📌 <b>الخدمات المتاحة في ({category_text}):</b>\nاختر الخدمة لإتمام الطلب:",
+            f"📌 <b>الخدمات الحقيقية في ({category_text}):</b>\n"
+            f"{preview_text}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "اختر الخدمة من الأزرار بالأسفل:",
             message.chat.id,
             wait_msg.message_id,
             reply_markup=kb,
@@ -642,12 +684,12 @@ def handle_purchase(call: types.CallbackQuery):
         return
 
     price = calc_price(base_price, category_text=category_text)
-    service_name = str(target_srv.get("name", f"خدمة #{service_id}"))
+    service_name = " ".join(str(target_srv.get("name", f"خدمة #{service_id}")).split())
 
     if user["balance"] < price:
         bot.answer_callback_query(
             call.id,
-            f"❌ رصيدك غير كافٍ (${user['balance']:.2f} / مطلوب ${price:.2f}).",
+            f"❌ رصيدك غير كافٍ ({format_price(user['balance'])} / مطلوب {format_price(price)}).",
             show_alert=True,
         )
         return
@@ -656,7 +698,7 @@ def handle_purchase(call: types.CallbackQuery):
     if input_mode == "username":
         bot.answer_callback_query(call.id, "أرسل يوزر المستلم")
         prompt = bot.edit_message_text(
-            f"🌟 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            f"🌟 <b>{service_name}</b>\n💵 السعر: <b>{format_price(price)}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "أرسل <b>يوزر المستلم</b> الآن (مثال: <code>@username</code>):",
             call.message.chat.id,
@@ -676,7 +718,7 @@ def handle_purchase(call: types.CallbackQuery):
     if input_mode == "link":
         bot.answer_callback_query(call.id, "أرسل الرابط")
         prompt = bot.edit_message_text(
-            f"🚀 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            f"🚀 <b>{service_name}</b>\n💵 السعر: <b>{format_price(price)}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "أرسل <b>رابط القناة أو المنشور</b> الآن:",
             call.message.chat.id,
@@ -696,7 +738,7 @@ def handle_purchase(call: types.CallbackQuery):
     if input_mode == "player_id":
         bot.answer_callback_query(call.id, "أرسل المعرف")
         prompt = bot.edit_message_text(
-            f"💬 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            f"💬 <b>{service_name}</b>\n💵 السعر: <b>{format_price(price)}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "أرسل <b>معرف الحساب / Player ID</b> الآن:",
             call.message.chat.id,
@@ -918,20 +960,20 @@ def _admin_finalize_deposit_amount(message: types.Message):
 
     target_user_id = req["user_id"]
     user = get_user(target_user_id)
-    user["balance"] = round(user["balance"] + amount, 2)
+    user["balance"] = round(user["balance"] + amount, 4)
     req["status"] = "approved"
     admin_awaiting_amount.pop(admin_id, None)
 
     bot.reply_to(
         message,
-        f"✅ تم اعتماد الشحن وإضافة <b>${amount:.2f}</b> للمستخدم <code>{target_user_id}</code>.",
+        f"✅ تم اعتماد الشحن وإضافة <b>{format_price(amount)}</b> للمستخدم <code>{target_user_id}</code>.",
     )
     try:
         bot.send_message(
             target_user_id,
             "✅ <b>تم تأكيد شحن رصيدك!</b>\n"
-            f"💵 المبلغ المضاف: <b>${amount:.2f}</b>\n"
-            f"💰 رصيدك الحالي: <b>${user['balance']:.2f}</b>",
+            f"💵 المبلغ المضاف: <b>{format_price(amount)}</b>\n"
+            f"💰 رصيدك الحالي: <b>{format_price(user['balance'])}</b>",
         )
     except Exception:
         pass
@@ -1010,7 +1052,7 @@ def profile(message: types.Message):
         "👤 <b>الملف الشخصي</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 المعرف: <code>{user_id}</code>\n"
-        f"💰 الرصيد المتاح: <b>${user['balance']:.2f}</b>\n"
+        f"💰 الرصيد المتاح: <b>{format_price(user['balance'])}</b>\n"
         f"⭐ الاشتراكات: <b>{subs_text}</b>",
     )
 
@@ -1065,10 +1107,10 @@ def _process_add_balance(message: types.Message):
         target_id = int(uid_str)
         amount = float(amt_str)
         user = get_user(target_id)
-        user["balance"] = round(user["balance"] + amount, 2)
-        bot.reply_to(message, f"✅ تم إضافة <b>${amount:.2f}</b> للمستخدم <code>{target_id}</code>.")
+        user["balance"] = round(user["balance"] + amount, 4)
+        bot.reply_to(message, f"✅ تم إضافة <b>{format_price(amount)}</b> للمستخدم <code>{target_id}</code>.")
         try:
-            bot.send_message(target_id, f"💰 تم إضافة <b>${amount:.2f}</b> إلى رصيدك من الإدارة.")
+            bot.send_message(target_id, f"💰 تم إضافة <b>{format_price(amount)}</b> إلى رصيدك من الإدارة.")
         except Exception:
             pass
     except Exception:
@@ -1087,8 +1129,8 @@ def _process_deduct_balance(message: types.Message):
         target_id = int(uid_str)
         amount = float(amt_str)
         user = get_user(target_id)
-        user["balance"] = round(max(0.0, user["balance"] - amount), 2)
-        bot.reply_to(message, f"✅ تم خصم <b>${amount:.2f}</b> من المستخدم <code>{target_id}</code>.")
+        user["balance"] = round(max(0.0, user["balance"] - amount), 4)
+        bot.reply_to(message, f"✅ تم خصم <b>{format_price(amount)}</b> من المستخدم <code>{target_id}</code>.")
     except Exception:
         bot.reply_to(message, "❌ الصيغة غير صحيحة. اكتب: <code>USER_ID AMOUNT</code>")
 
