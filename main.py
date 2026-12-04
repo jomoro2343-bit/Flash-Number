@@ -16,7 +16,7 @@ API_KEY = os.getenv("NUMBERS_API_KEY", "").strip()
 
 ADMIN_ID = 9039181421
 
-# قنوات الاشتراك الإجباري وقناة التفعيلات
+# قنوات الاشتراك الإجباري وقناة الإشعارات / التفعيلات
 MAIN_CHANNEL = "@Flash_number22"
 ACTIVATIONS_CHANNEL = "@flash_number223"
 FREE_MONEY_CHANNEL = "@freemoney2223"
@@ -29,9 +29,12 @@ mandatory_channels = [
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-users_db = {}              # {user_id: {"balance": 0.0, "banned": False, "subscriptions": []}}
-pending_deposits = {}      # {req_id: {"user_id": int, "method": str, "proof_text": str, "photo_id": str | None, "status": str}}
-admin_awaiting_amount = {} # {admin_id: req_id}
+users_db = {}                  # {user_id: {"balance": 0.0, "banned": False, "subscriptions": []}}
+pending_deposits = {}          # {req_id: {"user_id": int, "method": str, "proof_text": str, "photo_id": str | None, "status": str}}
+admin_awaiting_amount = {}     # {admin_id: req_id}
+awaiting_input = {}            # {user_id: {"service_id": str, "category_text": str, "price": float, "service_name": str, "mode": str, "prompt_msg_id": int}}
+orders_meta = {}               # {str(order_id): {"user": types.User, "service_name": str, "price": float}}
+notified_completed_orders = set()  # لتجنب تكرار إشعار اكتمال نفس الطلب
 
 # كاش مؤقت للخدمات لتسريع الاستجابة (600 ثانية = 10 دقائق)
 services_cache = {"data": None, "timestamp": 0}
@@ -42,38 +45,37 @@ MAX_BUTTONS = 8
 MIN_DEPOSIT = 0.05
 
 CATEGORIES = [
-    "🛒 شراء حساب تيليجرام جاهز",
+    "🛒 حسابات تيليجرام جاهزة",
     "🔑 جلسات تيليجرام",
-    "💬 شحن تطبيقات الشات",
+    "💬 شحن تطبيقات الدردشة",
     "⭐ اشتراكات VIP",
-    "🌟 النجوم",
-    "🚀 الرشق",
+    "🌟 نجوم تيليجرام",
+    "🚀 خدمات الرشق",
 ]
 
-# كلمات مفتاحية مخصصة لكل قسم لتقليل التداخل بين الأقسام
 CATEGORY_KEYWORDS = {
-    "🛒 شراء حساب تيليجرام جاهز": ["account", "ready", "حساب", "جاهز", "number", "رقم"],
+    "🛒 حسابات تيليجرام جاهزة": ["account", "ready", "حساب", "جاهز", "number", "رقم"],
     "🔑 جلسات تيليجرام": ["session", "tdata", "string", "جلسة", "جلسات"],
-    "💬 شحن تطبيقات الشات": ["whatsapp", "واتساب", "messenger", "viber", "imo", "line", "chat", "شات"],
-    "⭐ اشتراكات VIP": ["vip", "premium", "اشتراك", "اشتراكات", "بريميوم"],
-    "🌟 النجوم": ["star", "stars", "نجمة", "نجوم"],
-    "🚀 الرشق": ["boost", "member", "members", "view", "views", "reaction", "reactions", "رشق", "اعضاء", "مشاهدات", "tiktok", "instagram", "youtube"],
+    "💬 شحن تطبيقات الدردشة": ["chat apps", "whatsapp", "bigo", "chamet", "haki", "hawa", "hiya", "likee", "ahlan", "شات", "دردشة"],
+    "⭐ اشتراكات VIP": ["subscriptions", "vip", "premium", "اشتراك", "اشتراكات", "بريميوم"],
+    "🌟 نجوم تيليجرام": ["star", "stars", "نجمة", "نجوم"],
+    "🚀 خدمات الرشق": ["followers", "subscribers", "views", "likes", "comments", "reactions", "members", "boost", "رشق"],
 }
 
 PAYMENT_METHODS = {
     "bybit_uid": {
         "btn": "🟡 Bybit UID",
-        "title": "🟡 Bybit UID (تحويل داخلي بدون رسوم)",
+        "title": "🟡 Bybit UID — تحويل داخلي مجاني",
         "details": (
-            "Bybit UID: <code>592281473</code>\n"
+            "المعرف (UID): <code>592281473</code>\n"
             f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}$</b>"
         ),
     },
     "cwallet": {
         "btn": "💼 Cwallet ID",
-        "title": "💼 Cwallet (تحويل داخلي)",
+        "title": "💼 Cwallet — تحويل داخلي",
         "details": (
-            "Cwallet ID: <code>166380039</code>\n"
+            "المعرف (ID): <code>166380039</code>\n"
             f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}$</b>"
         ),
     },
@@ -171,7 +173,9 @@ def calc_price(base_price: float, category_text: str = "") -> float:
     base = float(base_price)
     if "الرشق" in category_text or "رشق" in category_text:
         return round(base + 0.03, 2)
-    if any(word in category_text for word in ["حساب", "جلسة", "شات"]):
+    if "النجوم" in category_text or "نجوم" in category_text:
+        return round(base + 0.07, 2)
+    if any(word in category_text for word in ["حساب", "جلسة", "شات", "دردشة"]):
         return round(base + 0.05, 2)
     return round(base + 0.10, 2)
 
@@ -182,6 +186,17 @@ def matches_category(item: dict, category_text: str) -> bool:
         return True
     haystack = f"{item.get('name', '')} {item.get('category', '')} {item.get('type', '')}".lower()
     return any(kw.lower() in haystack for kw in keywords)
+
+
+def detect_input_mode(category_text: str, service_name: str):
+    low_name = (service_name or "").lower()
+    if "النجوم" in category_text or "نجوم" in category_text or "star" in low_name or "premium" in low_name or "vip" in category_text.lower():
+        return "username"
+    if "الرشق" in category_text or "رشق" in category_text:
+        return "link"
+    if "شات" in category_text or "دردشة" in category_text or "player id" in low_name or "top-up by id" in low_name:
+        return "player_id"
+    return None
 
 
 def format_short_name(name: str, max_len: int = 26) -> str:
@@ -200,7 +215,7 @@ def call_api(action: str, params: dict = None):
     if params:
         payload.update(params)
     try:
-        resp = requests.post(API_URL, data=payload, timeout=8)
+        resp = requests.post(API_URL, data=payload, timeout=10)
         resp.raise_for_status()
         return resp.json()
     except requests.Timeout:
@@ -250,50 +265,86 @@ def mask_user_id(user_id: int) -> str:
     return f"{s[:3]}***{s[-2:]}"
 
 
-def notify_activations_channel(user: types.User, service_name: str, order_id, price: float):
+def notify_admin_new_user(user: types.User):
+    if not user or user.id == ADMIN_ID:
+        return
+    first_name = (user.first_name or "مستخدم").replace("<", "").replace(">", "")
+    username_str = f"@{user.username}" if user.username else "لا يوجد"
+    text = (
+        "🆕 <b>مستخدم جديد انضم إلى البوت!</b>\n\n"
+        f"👤 الاسم: <b>{first_name}</b>\n"
+        f"🔗 اليوزر: {username_str}\n"
+        f"🆔 المعرف (ID): <code>{user.id}</code>\n"
+        f"👥 إجمالي المستخدمين: <b>{len(users_db)}</b>"
+    )
+    try:
+        bot.send_message(ADMIN_ID, text)
+    except Exception as e:
+        print(f"Failed to send new user notification: {e}")
+
+
+def is_order_completed(status_val) -> bool:
+    if not status_val:
+        return False
+    s = str(status_val).strip().lower()
+    return s in {"completed", "complete", "done", "مكتمل", "اكتمل"}
+
+
+def notify_completed_order(user: types.User, service_name: str, order_id, price: float, extra_info: str = ""):
     if not ACTIVATIONS_CHANNEL:
         return
+    order_key = str(order_id)
+    if order_key in notified_completed_orders:
+        return
+
+    notified_completed_orders.add(order_key)
     masked_id = mask_user_id(user.id)
     first_name = (user.first_name or "مستخدم").replace("<", "").replace(">", "")
     msg_text = (
-        "✅ <b>تم إتمام عملية شراء جديدة بنجاح!</b>\n\n"
+        "🎉 <b>إشعار طلب مكتمل (Completed)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"👤 العميل: <b>{first_name}</b> (<code>{masked_id}</code>)\n"
         f"🛒 الخدمة: <b>{service_name}</b>\n"
         f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
-        f"💵 السعر: <b>${price:.2f}</b>\n\n"
-        f"📢 القناة الأساسية: {MAIN_CHANNEL}"
+        f"💵 القيمة: <b>${price:.2f}</b>{extra_info}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📢 {MAIN_CHANNEL}"
     )
     try:
         bot.send_message(ACTIVATIONS_CHANNEL, msg_text)
     except Exception as e:
-        print(f"Failed to send activation notification: {e}")
+        print(f"Failed to send completed order notification: {e}")
 
 
 def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add(
-        types.KeyboardButton("🛒 شراء حساب تيليجرام جاهز"),
+        types.KeyboardButton("🛒 حسابات تيليجرام جاهزة"),
         types.KeyboardButton("🔑 جلسات تيليجرام"),
     )
     kb.add(
-        types.KeyboardButton("💬 شحن تطبيقات الشات"),
+        types.KeyboardButton("💬 شحن تطبيقات الدردشة"),
         types.KeyboardButton("⭐ اشتراكات VIP"),
     )
     kb.add(
-        types.KeyboardButton("🌟 النجوم"),
-        types.KeyboardButton("🚀 الرشق"),
+        types.KeyboardButton("🌟 نجوم تيليجرام"),
+        types.KeyboardButton("🚀 خدمات الرشق"),
     )
     kb.add(
         types.KeyboardButton("💳 شحن الرصيد"),
         types.KeyboardButton("👤 حسابي"),
     )
     if is_admin(user_id):
-        kb.add(types.KeyboardButton("🛠 لوحة التحكم"))
+        kb.add(types.KeyboardButton("🛠 لوحة الإدارة"))
     return kb
 
 
 def admin_menu() -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.add(
+        types.KeyboardButton("💰 رصيد المزود"),
+        types.KeyboardButton("🔄 تحديث كاش الخدمات"),
+    )
     kb.add(
         types.KeyboardButton("➕ إضافة رصيد"),
         types.KeyboardButton("➖ خصم رصيد"),
@@ -303,17 +354,14 @@ def admin_menu() -> types.ReplyKeyboardMarkup:
         types.KeyboardButton("📣 رسالة للمستخدمين"),
     )
     kb.add(
-        types.KeyboardButton("➕ إضافة قناة اشتراك إجباري"),
-        types.KeyboardButton("🗑 حذف قناة من الاشتراك الإجباري"),
+        types.KeyboardButton("➕ إضافة قناة إجبارية"),
+        types.KeyboardButton("🗑 حذف قناة إجبارية"),
     )
     kb.add(
         types.KeyboardButton("🚫 حظر مستخدم"),
         types.KeyboardButton("✅ إلغاء حظر مستخدم"),
     )
-    kb.add(
-        types.KeyboardButton("🔄 تحديث كاش الخدمات"),
-        types.KeyboardButton("🔙 القائمة الرئيسية"),
-    )
+    kb.add(types.KeyboardButton("🔙 القائمة الرئيسية"))
     return kb
 
 
@@ -321,40 +369,168 @@ def guard_user(message: types.Message) -> bool:
     user_id = message.from_user.id
     user = get_user(user_id)
     if user.get("banned", False):
-        bot.send_message(message.chat.id, "🚫 تم حظرك من استخدام البوت.")
+        bot.send_message(message.chat.id, "🚫 <b>تم حظر حسابك من استخدام البوت.</b>")
         return False
     if not is_admin(user_id) and not check_mandatory_sub(user_id):
         ch_lines = []
         for idx, ch in enumerate(mandatory_channels, start=1):
             label = ""
             if ch == MAIN_CHANNEL:
-                label = " (الأساسية)"
+                label = " — القناة الرئيسية"
             elif ch == ACTIVATIONS_CHANNEL:
-                label = " (التفعيلات)"
+                label = " — قناة الإشعارات"
             elif ch == FREE_MONEY_CHANNEL:
-                label = " (ربح مجاني)"
-            ch_lines.append(f"{idx}- {ch}{label}")
+                label = " — ربح مجاني"
+            ch_lines.append(f"<b>{idx}.</b> {ch}{label}")
         ch_text = "\n".join(ch_lines) if ch_lines else "يرجى مراجعة الإدارة"
         bot.send_message(
             message.chat.id,
-            f"⚠️ <b>يجب الاشتراك في القنوات التالية أولاً لاستخدام البوت:</b>\n\n{ch_text}\n\nبعد الاشتراك أرسل /start",
+            "🔒 <b>للمتابعة، يرجى الاشتراك في القنوات التالية أولاً:</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{ch_text}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "بعد الاشتراك أرسل /start للمتابعة.",
         )
         return False
     return True
 
 
+def _order_actions_keyboard(order_id, is_account_like: bool = False) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(types.InlineKeyboardButton("🔄 تحديث الحالة (Status)", callback_data=f"ord_st|{order_id}"))
+    if is_account_like:
+        kb.add(
+            types.InlineKeyboardButton("📩 طلب كود جديد", callback_data=f"ord_cd|{order_id}"),
+            types.InlineKeyboardButton("🚪 تسجيل خروج (Logout)", callback_data=f"ord_lo|{order_id}"),
+        )
+    return kb
+
+
+def _execute_order(
+    chat_id: int,
+    message_id: int,
+    from_user: types.User,
+    service_id: str,
+    service_name: str,
+    category_text: str,
+    price: float,
+    link_val: str = None,
+    quantity: int = 1,
+):
+    user = get_user(from_user.id)
+    if user["balance"] < price:
+        bot.send_message(
+            chat_id,
+            f"❌ <b>رصيدك غير كافٍ</b> (المتوفر: <code>${user['balance']:.2f}</code> / المطلوب: <code>${price:.2f}</code>).",
+        )
+        return
+
+    params = {
+        "service": service_id,
+        "quantity": quantity,
+        "external_id": uuid.uuid4().hex[:16],
+    }
+    if link_val:
+        params["link"] = link_val
+
+    api_res = call_api("add", params)
+
+    if isinstance(api_res, dict) and api_res.get("order") and not api_res.get("error"):
+        user["balance"] = round(user["balance"] - price, 2)
+        order_id = api_res["order"]
+
+        orders_meta[str(order_id)] = {
+            "user": from_user,
+            "service_name": service_name,
+            "price": price,
+        }
+
+        extra_info = ""
+        for k in ("status", "phone", "code", "password", "number", "otp", "account", "session"):
+            if api_res.get(k):
+                extra_info += f"\n🔑 <b>{k}</b>: <code>{api_res[k]}</code>"
+
+        is_acc = any(w in (category_text + " " + service_name).lower() for w in ["حساب", "جلسة", "account", "session"])
+        reply_kb = _order_actions_keyboard(order_id, is_account_like=is_acc)
+
+        msg_body = (
+            "✅ <b>تم تسجيل طلبك بنجاح!</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🛒 الخدمة: <b>{service_name}</b>\n"
+            f"🆔 رقم الطلب: <code>#{order_id}</code>{extra_info}\n"
+            f"💵 المبلغ المخصوم: <b>${price:.2f}</b>\n"
+            f"💰 رصيدك المتبقي: <b>${user['balance']:.2f}</b>"
+        )
+        try:
+            bot.edit_message_text(msg_body, chat_id, message_id, reply_markup=reply_kb)
+        except Exception:
+            bot.send_message(chat_id, msg_body, reply_markup=reply_kb)
+
+        if is_order_completed(api_res.get("status")):
+            notify_completed_order(from_user, service_name, order_id, price)
+    else:
+        err_msg = (
+            api_res.get("error", "تعذر تنفيذ الطلب من المزود ولم يتم خصم رصيد.")
+            if isinstance(api_res, dict)
+            else "تعذر تنفيذ الطلب ولم يتم خصم رصيد."
+        )
+        bot.send_message(
+            chat_id,
+            f"⚠️ <b>{err_msg}</b>\n💰 رصيدك لم يتأثر: <b>${user['balance']:.2f}</b>",
+        )
+
+
+def _handle_custom_order_input(message: types.Message):
+    user_id = message.from_user.id
+    ctx = awaiting_input.pop(user_id, None)
+    if not ctx:
+        return
+    if is_banned(user_id):
+        return
+
+    text_val = (message.text or "").strip()
+    if not text_val:
+        bot.reply_to(message, "❌ لم يتم استلام قيمة صالحة. أعد المحاولة من القائمة.")
+        return
+
+    if ctx["mode"] == "username" and not text_val.startswith("@"):
+        text_val = "@" + text_val
+
+    _execute_order(
+        chat_id=message.chat.id,
+        message_id=ctx["prompt_msg_id"],
+        from_user=message.from_user,
+        service_id=ctx["service_id"],
+        service_name=ctx["service_name"],
+        category_text=ctx["category_text"],
+        price=ctx["price"],
+        link_val=text_val,
+        quantity=1,
+    )
+
+
 @bot.message_handler(commands=["start"])
 def start(message: types.Message):
-    user_id = message.from_user.id
+    from_user = message.from_user
+    user_id = from_user.id
+    is_new_user = user_id not in users_db
     user = get_user(user_id)
+
+    if is_new_user:
+        notify_admin_new_user(from_user)
+
     if not guard_user(message):
         return
 
     bal = user["balance"]
+    first_name = (from_user.first_name or "صديقنا").replace("<", "").replace(">", "")
     text = (
-        "🔥 <b>أهلاً بك في بوت Flash Number</b>\n\n"
+        f"✨ <b>أهلاً بك يا {first_name} في Flash Number</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
-        f"💰 رصيدك الحالي: <b>${bal:.2f}</b>"
+        f"💰 رصيدك الحالي: <b>${bal:.2f}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "اختر القسم المطلوب من القائمة بالأسفل 👇"
     )
     bot.send_message(message.chat.id, text, reply_markup=main_menu(user_id))
 
@@ -366,7 +542,7 @@ def category_handler(message: types.Message):
 
     category_text = message.text or ""
     cat_idx = CATEGORIES.index(category_text)
-    wait_msg = bot.send_message(message.chat.id, "⏳ جاري جلب الخدمات...")
+    wait_msg = bot.send_message(message.chat.id, "⏳ <b>جاري تحميل قائمة الخدمات...</b>")
 
     data = get_cached_services(allow_live_fetch=False)
     if not isinstance(data, list):
@@ -375,7 +551,7 @@ def category_handler(message: types.Message):
             daemon=True,
         ).start()
         bot.edit_message_text(
-            "⚠️ الخدمات قيد التحديث في الخلفية الآن، جرّب تضغط على القسم مرة أخرى بعد ثوانٍ أو استخدم «🔄 تحديث كاش الخدمات».",
+            "🔄 <b>يتم تحديث الخدمات في الخلفية الآن...</b>\nأعد الضغط على القسم بعد ثوانٍ أو استخدم «🔄 تحديث كاش الخدمات».",
             message.chat.id,
             wait_msg.message_id,
         )
@@ -411,13 +587,13 @@ def category_handler(message: types.Message):
 
     if found == 0:
         bot.edit_message_text(
-            f"⚠️ لا توجد خدمات متاحة حالياً في قسم <b>{category_text}</b>.",
+            f"📭 <b>لا توجد خدمات متاحة حالياً في قسم {category_text}.</b>",
             message.chat.id,
             wait_msg.message_id,
         )
     else:
         bot.edit_message_text(
-            f"🌐 <b>اختر الخدمة المطلوبة من ({category_text}):</b>",
+            f"📌 <b>الخدمات المتاحة في ({category_text}):</b>\nاختر الخدمة لإتمام الطلب:",
             message.chat.id,
             wait_msg.message_id,
             reply_markup=kb,
@@ -476,37 +652,110 @@ def handle_purchase(call: types.CallbackQuery):
         )
         return
 
-    bot.answer_callback_query(call.id, "⏳ جاري تنفيذ الطلب...")
-    api_res = call_api("add", {"service": service_id, "quantity": 1})
-
-    if isinstance(api_res, dict) and api_res.get("order") and not api_res.get("error"):
-        user["balance"] = round(user["balance"] - price, 2)
-        order_id = api_res["order"]
-        extra_info = ""
-        for k in ("number", "phone", "code", "otp", "account", "session"):
-            if api_res.get(k):
-                extra_info += f"\n🔑 <b>{k}</b>: <code>{api_res[k]}</code>"
-
-        bot.edit_message_text(
-            "✅ <b>تم تأكيد طلبك بنجاح!</b>\n"
-            f"🛒 الخدمة: <b>{service_name}</b>\n"
-            f"🆔 رقم الطلب: <code>#{order_id}</code>{extra_info}\n"
-            f"💵 المبلغ المخصوم: <b>${price:.2f}</b>\n"
-            f"💰 رصيدك المتبقي: <b>${user['balance']:.2f}</b>",
+    input_mode = detect_input_mode(category_text, service_name)
+    if input_mode == "username":
+        bot.answer_callback_query(call.id, "أرسل يوزر المستلم")
+        prompt = bot.edit_message_text(
+            f"🌟 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "أرسل <b>يوزر المستلم</b> الآن (مثال: <code>@username</code>):",
             call.message.chat.id,
             call.message.message_id,
         )
-        notify_activations_channel(call.from_user, service_name, order_id, price)
-    else:
-        err_msg = (
-            api_res.get("error", "تعذر تنفيذ الطلب من المزود ولم يتم خصم رصيد.")
-            if isinstance(api_res, dict)
-            else "تعذر تنفيذ الطلب ولم يتم خصم رصيد."
-        )
-        bot.send_message(
+        awaiting_input[user_id] = {
+            "service_id": service_id,
+            "service_name": service_name,
+            "category_text": category_text,
+            "price": price,
+            "mode": "username",
+            "prompt_msg_id": prompt.message_id,
+        }
+        bot.register_next_step_handler(prompt, _handle_custom_order_input)
+        return
+
+    if input_mode == "link":
+        bot.answer_callback_query(call.id, "أرسل الرابط")
+        prompt = bot.edit_message_text(
+            f"🚀 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "أرسل <b>رابط القناة أو المنشور</b> الآن:",
             call.message.chat.id,
-            f"⚠️ {err_msg}\n💰 رصيدك لم يتأثر: <b>${user['balance']:.2f}</b>",
+            call.message.message_id,
         )
+        awaiting_input[user_id] = {
+            "service_id": service_id,
+            "service_name": service_name,
+            "category_text": category_text,
+            "price": price,
+            "mode": "link",
+            "prompt_msg_id": prompt.message_id,
+        }
+        bot.register_next_step_handler(prompt, _handle_custom_order_input)
+        return
+
+    if input_mode == "player_id":
+        bot.answer_callback_query(call.id, "أرسل المعرف")
+        prompt = bot.edit_message_text(
+            f"💬 <b>{service_name}</b>\n💵 السعر: <b>${price:.2f}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "أرسل <b>معرف الحساب / Player ID</b> الآن:",
+            call.message.chat.id,
+            call.message.message_id,
+        )
+        awaiting_input[user_id] = {
+            "service_id": service_id,
+            "service_name": service_name,
+            "category_text": category_text,
+            "price": price,
+            "mode": "player_id",
+            "prompt_msg_id": prompt.message_id,
+        }
+        bot.register_next_step_handler(prompt, _handle_custom_order_input)
+        return
+
+    bot.answer_callback_query(call.id, "⏳ جاري تنفيذ الطلب...")
+    _execute_order(
+        chat_id=call.message.chat.id,
+        message_id=call.message.message_id,
+        from_user=call.from_user,
+        service_id=service_id,
+        service_name=service_name,
+        category_text=category_text,
+        price=price,
+        link_val=None,
+        quantity=1,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("ord_"))
+def handle_order_actions(call: types.CallbackQuery):
+    parts = call.data.split("|", 1)
+    if len(parts) != 2:
+        return
+    cmd, order_id = parts[0], parts[1]
+
+    if cmd == "ord_st":
+        res = call_api("status", {"order": order_id})
+        bot.answer_callback_query(call.id, "تم تحديث الحالة")
+        bot.send_message(call.message.chat.id, f"📊 <b>حالة الطلب</b> <code>#{order_id}</code>:\n<code>{res}</code>")
+
+        if isinstance(res, dict) and is_order_completed(res.get("status")):
+            meta = orders_meta.get(str(order_id))
+            if meta:
+                notify_completed_order(
+                    user=meta["user"],
+                    service_name=meta["service_name"],
+                    order_id=order_id,
+                    price=meta["price"],
+                )
+    elif cmd == "ord_cd":
+        res = call_api("code", {"order": order_id})
+        bot.answer_callback_query(call.id, "تم طلب الكود")
+        bot.send_message(call.message.chat.id, f"📩 <b>كود الطلب</b> <code>#{order_id}</code>:\n<code>{res}</code>")
+    elif cmd == "ord_lo":
+        res = call_api("logout", {"order": order_id})
+        bot.answer_callback_query(call.id, "تم تسجيل الخروج")
+        bot.send_message(call.message.chat.id, f"🚪 <b>تسجيل الخروج</b> <code>#{order_id}</code>:\n<code>{res}</code>")
 
 
 # --- شحن الرصيد وإرسال إثبات التحويل للأدمن ---
@@ -559,16 +808,17 @@ def _handle_deposit_proof(message: types.Message, method_key: str):
 
     bot.reply_to(
         message,
-        "📩 <b>تم إرسال إثبات التحويل إلى الأدمن بنجاح!</b>\n"
+        "📩 <b>تم استلام إثبات الشحن وإرساله للمراجعة!</b>\n"
         f"🆔 رقم الطلب: <code>{req_id}</code>\n"
-        "⏳ سيتم مراجعته وإضافة الرصيد لحسابك فور التأكيد.",
+        "⏳ سيتم إضافة الرصيد لحسابك فور اعتماد الإدارة.",
     )
 
     username_str = f"@{user.username}" if user.username else "لا يوجد"
     first_name = (user.first_name or "مستخدم").replace("<", "").replace(">", "")
     admin_caption = (
-        "💳 <b>طلب شحن رصيد جديد!</b>\n\n"
-        f"🆔 طلب رقم: <code>{req_id}</code>\n"
+        "💳 <b>طلب شحن رصيد جديد</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 رقم الطلب: <code>{req_id}</code>\n"
         f"👤 المستخدم: <b>{first_name}</b> ({username_str})\n"
         f"🔢 المعرف (ID): <code>{user_id}</code>\n"
         f"💰 الوسيلة: <b>{method_title}</b>\n"
@@ -577,7 +827,7 @@ def _handle_deposit_proof(message: types.Message, method_key: str):
 
     admin_kb = types.InlineKeyboardMarkup(row_width=2)
     admin_kb.add(
-        types.InlineKeyboardButton("✅ تأكيد الشحن", callback_data=f"dep_ok_{req_id}"),
+        types.InlineKeyboardButton("✅ قبول الشحن", callback_data=f"dep_ok_{req_id}"),
         types.InlineKeyboardButton("❌ رفض الشحن", callback_data=f"dep_no_{req_id}"),
     )
 
@@ -597,9 +847,10 @@ def deposit(message: types.Message):
 
     bot.send_message(
         message.chat.id,
-        "💳 <b>اختر وسيلة الشحن المناسبة لك:</b>\n"
-        f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n\n"
-        "📌 بعد اختيار الوسيلة وإتمام التحويل، أرسل سكرين التحويل وهاش العملية.",
+        "💳 <b>شحن الرصيد</b>\n"
+        f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "اختر وسيلة الدفع المناسبة ثم أرسل صورة الإيصال أو هاش العملية:",
         reply_markup=_payments_keyboard(),
     )
 
@@ -616,9 +867,11 @@ def handle_payment_method(call: types.CallbackQuery):
     kb.add(types.InlineKeyboardButton("🔙 رجوع لوسائل الدفع", callback_data="back_to_payments"))
 
     text = (
-        f"<b>{method['title']}</b>\n\n"
-        f"{method['details']}\n\n"
-        "📸 <b>الآن أرسل صورة سكرين بالتحويل وهاش/رقم العملية في رسالة واحدة أو متتالية:</b>"
+        f"<b>{method['title']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{method['details']}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📸 أرسل الآن <b>صورة سكرين التحويل</b> أو <b>هاش العملية</b>:"
     )
     sent = bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
     bot.register_next_step_handler(sent, _handle_deposit_proof, method_key)
@@ -628,9 +881,10 @@ def handle_payment_method(call: types.CallbackQuery):
 def back_to_payments(call: types.CallbackQuery):
     bot.clear_step_handler_by_chat_id(call.message.chat.id)
     bot.edit_message_text(
-        "💳 <b>اختر وسيلة الشحن المناسبة لك:</b>\n"
-        f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n\n"
-        "📌 بعد التحويل، أرسل صورة الإيصال أو هاش العملية لتأكيد وإضافة الرصيد.",
+        "💳 <b>شحن الرصيد</b>\n"
+        f"📉 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT:.2f}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "اختر وسيلة الدفع المناسبة ثم أرسل صورة الإيصال أو هاش العملية:",
         call.message.chat.id,
         call.message.message_id,
         reply_markup=_payments_keyboard(),
@@ -670,12 +924,12 @@ def _admin_finalize_deposit_amount(message: types.Message):
 
     bot.reply_to(
         message,
-        f"✅ تم تأكيد الشحن وإضافة <b>${amount:.2f}</b> لحساب المستخدم <code>{target_user_id}</code>.",
+        f"✅ تم اعتماد الشحن وإضافة <b>${amount:.2f}</b> للمستخدم <code>{target_user_id}</code>.",
     )
     try:
         bot.send_message(
             target_user_id,
-            "✅ <b>تم تأكيد شحن رصيدك بنجاح!</b>\n"
+            "✅ <b>تم تأكيد شحن رصيدك!</b>\n"
             f"💵 المبلغ المضاف: <b>${amount:.2f}</b>\n"
             f"💰 رصيدك الحالي: <b>${user['balance']:.2f}</b>",
         )
@@ -701,7 +955,7 @@ def handle_admin_deposit_decision(call: types.CallbackQuery):
         bot.answer_callback_query(call.id, "اكتب المبلغ المراد إضافته")
         msg = bot.send_message(
             call.message.chat.id,
-            f"💵 أرسل المبلغ بالدولار المراد إضافته للطلب <code>{req_id}</code> (المستخدم <code>{req['user_id']}</code>):",
+            f"💵 أرسل المبلغ بالدولار لإضافته للطلب <code>{req_id}</code> (المستخدم <code>{req['user_id']}</code>):",
         )
         bot.register_next_step_handler(msg, _admin_finalize_deposit_amount)
 
@@ -737,7 +991,7 @@ def handle_admin_deposit_decision(call: types.CallbackQuery):
                 target_user_id,
                 "❌ <b>تم رفض طلب شحن الرصيد.</b>\n"
                 f"🆔 رقم الطلب: <code>{req_id}</code>\n"
-                "تأكد من صحة السكرين أو هاش العملية وأعد المحاولة أو تواصل مع الإدارة.",
+                "تحقق من صحة السكرين أو الهاش وأعد المحاولة أو تواصل مع الإدارة.",
             )
         except Exception:
             pass
@@ -753,17 +1007,23 @@ def profile(message: types.Message):
     subs_text = "، ".join(user["subscriptions"]) if user["subscriptions"] else "لا يوجد"
     bot.send_message(
         message.chat.id,
-        "👤 <b>معلومات حسابك:</b>\n\n"
+        "👤 <b>الملف الشخصي</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 المعرف: <code>{user_id}</code>\n"
-        f"💰 الرصيد: <b>${user['balance']:.2f}</b>\n"
+        f"💰 الرصيد المتاح: <b>${user['balance']:.2f}</b>\n"
         f"⭐ الاشتراكات: <b>{subs_text}</b>",
     )
 
 
-# --- لوحة التحكم ---
-@bot.message_handler(func=lambda m: m.text == "🛠 لوحة التحكم" and is_admin(m.from_user.id))
+# --- لوحة الإدارة ---
+@bot.message_handler(func=lambda m: m.text == "🛠 لوحة الإدارة" and is_admin(m.from_user.id))
 def admin_panel(message: types.Message):
-    bot.send_message(message.chat.id, "🛠 <b>مرحباً بك في لوحة التحكم:</b>", reply_markup=admin_menu())
+    bot.send_message(
+        message.chat.id,
+        "🛠 <b>لوحة الإدارة</b>\n"
+        f"👥 عدد المستخدمين المسجلين: <b>{len(users_db)}</b>",
+        reply_markup=admin_menu(),
+    )
 
 
 @bot.message_handler(func=lambda m: m.text == "🔙 القائمة الرئيسية")
@@ -772,9 +1032,21 @@ def back_to_main(message: types.Message):
         return
     bot.send_message(
         message.chat.id,
-        "تم الرجوع للقائمة الرئيسية:",
+        "🏠 <b>القائمة الرئيسية:</b>",
         reply_markup=main_menu(message.from_user.id),
     )
+
+
+@bot.message_handler(func=lambda m: m.text == "💰 رصيد المزود" and is_admin(m.from_user.id))
+def provider_balance_handler(message: types.Message):
+    res = call_api("balance")
+    if isinstance(res, dict) and "balance" in res:
+        bot.reply_to(
+            message,
+            f"💰 رصيدك في المزود: <b>{res.get('balance')} {res.get('currency', 'USD')}</b>",
+        )
+    else:
+        bot.reply_to(message, f"⚠️ تعذر جلب الرصيد:\n<code>{res}</code>")
 
 
 @bot.message_handler(func=lambda m: m.text == "🔄 تحديث كاش الخدمات" and is_admin(m.from_user.id))
@@ -862,7 +1134,7 @@ def _process_add_channel(message: types.Message):
     bot.reply_to(message, f"✅ تم إضافة قناة الاشتراك الإجباري: <code>{ch}</code>")
 
 
-@bot.message_handler(func=lambda m: m.text == "➕ إضافة قناة اشتراك إجباري" and is_admin(m.from_user.id))
+@bot.message_handler(func=lambda m: m.text == "➕ إضافة قناة إجبارية" and is_admin(m.from_user.id))
 def ask_add_channel(message: types.Message):
     msg = bot.reply_to(message, "أرسل يوزر القناة مثل <code>@channel_name</code> (تأكد أن البوت أدمن فيها):")
     bot.register_next_step_handler(msg, _process_add_channel)
@@ -882,7 +1154,7 @@ def _process_remove_channel(message: types.Message):
         bot.reply_to(message, f"⚠️ القناة <code>{ch}</code> غير موجودة في القائمة.")
 
 
-@bot.message_handler(func=lambda m: m.text == "🗑 حذف قناة من الاشتراك الإجباري" and is_admin(m.from_user.id))
+@bot.message_handler(func=lambda m: m.text == "🗑 حذف قناة إجبارية" and is_admin(m.from_user.id))
 def ask_remove_channel(message: types.Message):
     current = "\n".join(mandatory_channels) if mandatory_channels else "لا توجد قنوات حالياً"
     msg = bot.reply_to(message, f"القنوات الحالية:\n{current}\n\nأرسل يوزر القناة لحذفها:")
