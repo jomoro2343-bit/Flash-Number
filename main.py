@@ -41,6 +41,16 @@ MAX_BUTTONS = 8
 
 MIN_DEPOSIT = 0.05
 
+# كلمات مفتاحية لفلترة الخدمات لكل قسم
+CATEGORY_KEYWORDS = {
+    "🛒 شراء حساب تيليجرام جاهز": ["telegram", "tg", "account", "حساب", "تيليجرام", "تليجرام"],
+    "🔑 جلسات تيليجرام": ["session", "tdata", "جلسة", "جلسات", "string", "telegram"],
+    "💬 شحن تطبيقات الشات": ["whatsapp", "واتساب", "chat", "شات", "messenger", "viber", "imo", "line"],
+    "⭐ اشتراكات VIP": ["vip", "premium", "اشتراك", "اشتراكات", "star", "stars"],
+    "🌟 النجوم": ["star", "stars", "نجمة", "نجوم", "telegram"],
+    "🚀 الرشق": ["boost", "member", "members", "view", "views", "reaction", "رشق", "اعضاء", "مشاهدات"],
+}
+
 # طرق الدفع الخاصة بك (الحد الأدنى للإيداع: 0.05)
 PAYMENT_METHODS = {
     "bybit_uid": {
@@ -160,6 +170,14 @@ def calc_price(base_price: float, category_text: str = "", service_name: str = "
     return round(base + 0.10, 2)
 
 
+def matches_category(item: dict, category_text: str) -> bool:
+    keywords = CATEGORY_KEYWORDS.get(category_text, [])
+    if not keywords:
+        return True
+    haystack = f"{item.get('name', '')} {item.get('category', '')} {item.get('type', '')}".lower()
+    return any(kw.lower() in haystack for kw in keywords)
+
+
 def call_api(action: str, params: dict = None) -> dict:
     if not API_KEY:
         print("API Warning: NUMBERS_API_KEY is empty!")
@@ -169,7 +187,7 @@ def call_api(action: str, params: dict = None) -> dict:
     if params:
         payload.update(params)
     try:
-        resp = requests.post(API_URL, data=payload, timeout=3)
+        resp = requests.post(API_URL, data=payload, timeout=5)
         resp.raise_for_status()
         return resp.json()
     except requests.Timeout:
@@ -359,10 +377,14 @@ def category_handler(message: types.Message):
         )
         return
 
+    filtered = [item for item in data if isinstance(item, dict) and matches_category(item, category_text)]
+    if not filtered:
+        filtered = [item for item in data if isinstance(item, dict)]
+
     kb = types.InlineKeyboardMarkup(row_width=1)
     found = 0
 
-    for item in data:
+    for item in filtered:
         if found >= MAX_BUTTONS:
             break
         try:
@@ -375,11 +397,11 @@ def category_handler(message: types.Message):
         if srv_id is None:
             continue
 
-        cb_data = f"buy_{srv_id}_{calc_price(base_price, category_text=category_text, service_name=name):.2f}"
+        final_price = calc_price(base_price, category_text=category_text, service_name=name)
+        cb_data = f"buy_{srv_id}_{final_price:.2f}"
         if len(cb_data.encode("utf-8")) > 64:
             continue
 
-        final_price = calc_price(base_price, category_text=category_text, service_name=name)
         kb.add(
             types.InlineKeyboardButton(
                 f"{name} — ${final_price:.2f}",
@@ -438,14 +460,18 @@ def handle_purchase(call: types.CallbackQuery):
         },
     )
 
-    if isinstance(api_res, dict) and "order" in api_res:
+    if isinstance(api_res, dict) and "order" in api_res and not api_res.get("error"):
         user["balance"] = round(user["balance"] - price, 2)
         order_id = api_res["order"]
+        extra_info = ""
+        for k in ("number", "phone", "code", "otp", "account", "session"):
+            if api_res.get(k):
+                extra_info += f"\n🔑 <b>{k}</b>: <code>{api_res[k]}</code>"
 
         bot.edit_message_text(
             "✅ <b>تم تأكيد طلبك بنجاح!</b>\n"
             f"🛒 الخدمة: <b>{service_name}</b>\n"
-            f"🆔 رقم الطلب: <code>{order_id}</code>\n"
+            f"🆔 رقم الطلب: <code>{order_id}</code>{extra_info}\n"
             f"💵 المبلغ المخصوم: <b>${price:.2f}</b>\n"
             f"💰 رصيدك المتبقي: <b>${user['balance']:.2f}</b>",
             call.message.chat.id,
@@ -454,8 +480,8 @@ def handle_purchase(call: types.CallbackQuery):
 
         notify_activations_channel(call.from_user, service_name, order_id, price)
     else:
-        err_msg = api_res.get("error", "تعذر تنفيذ الطلب من المزود.") if isinstance(api_res, dict) else "تعذر تنفيذ الطلب."
-        bot.send_message(call.message.chat.id, f"⚠️ {err_msg}")
+        err_msg = api_res.get("error", "تعذر تنفيذ الطلب من المزود ولم يتم خصم رصيد.") if isinstance(api_res, dict) else "تعذر تنفيذ الطلب ولم يتم خصم رصيد."
+        bot.send_message(call.message.chat.id, f"⚠️ {err_msg}\n💰 رصيدك لم يتأثر: <b>${user['balance']:.2f}</b>")
 
 
 # --- شحن الرصيد وإرسال إثبات التحويل للأدمن ---
