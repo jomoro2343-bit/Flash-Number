@@ -392,19 +392,20 @@ def category_handler(message: types.Message):
         except (ValueError, TypeError):
             continue
 
-        name = str(item.get("name", "خدمة"))[:25]
+        name = str(item.get("name", "خدمة"))[:22]
         srv_id = item.get("service", item.get("id"))
         if srv_id is None:
             continue
 
         final_price = calc_price(base_price, category_text=category_text, service_name=name)
+        btn_text = f"{name} — ${final_price:.2f}"
         cb_data = f"buy_{srv_id}_{final_price:.2f}"
-        if len(cb_data.encode("utf-8")) > 64:
+        if len(cb_data.encode("utf-8")) > 64 or len(btn_text.encode("utf-8")) > 55:
             continue
 
         kb.add(
             types.InlineKeyboardButton(
-                f"{name} — ${final_price:.2f}",
+                btn_text,
                 callback_data=cb_data,
             )
         )
