@@ -730,18 +730,97 @@ def services_pagination(call):
 
 
 # ==============================
-# تنفيذ الطلبات والشراء
+# تنفيذ الطلبات واستخراج الرقم والكود
 # ==============================
 
+def _flatten_search_dicts(obj):
+    found = []
+    if isinstance(obj, dict):
+        found.append(obj)
+        for v in obj.values():
+            found.extend(_flatten_search_dicts(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_flatten_search_dicts(item))
+    return found
+
+
+def _extract_order_details(api_data) -> dict:
+    details = {
+        "status": "",
+        "phone": "",
+        "code": "",
+        "password": "",
+    }
+    if not isinstance(api_data, dict):
+        return details
+
+    dicts = _flatten_search_dicts(api_data)
+
+    status_keys = ("status", "state")
+    phone_keys = ("phone", "number", "tel", "mobile", "phone_number")
+    code_keys = ("code", "otp", "sms", "login_code", "verification_code", "auth_code")
+    pass_keys = ("password", "2fa", "two_fa", "pass")
+
+    for d in dicts:
+        for k in status_keys:
+            if not details["status"] and d.get(k) not in (None, ""):
+                details["status"] = str(d.get(k))
+        for k in phone_keys:
+            if not details["phone"] and d.get(k) not in (None, ""):
+                details["phone"] = str(d.get(k))
+        for k in code_keys:
+            if not details["code"] and d.get(k) not in (None, ""):
+                details["code"] = str(d.get(k))
+        for k in pass_keys:
+            if not details["password"] and d.get(k) not in (None, ""):
+                details["password"] = str(d.get(k))
+
+    return details
+
+
 def _order_actions_keyboard(order_id):
-    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         types.InlineKeyboardButton(
-            "🔄 تحديث الحالة",
-            callback_data=f"ord_st|{order_id}"
+            "📩 جلب الكود",
+            callback_data=f"ord_code|{order_id}"
+        ),
+        types.InlineKeyboardButton(
+            "📱 تحديث الرقم",
+            callback_data=f"ord_num|{order_id}"
         )
     )
     return kb
+
+
+def _format_order_message(order_id, service_name, price, balance, info: dict):
+    status = info.get("status") or "تم الحجز"
+    phone = info.get("phone") or "جاري التجهيز..."
+    code = info.get("code") or "لم يصل بعد (سجّل بالرقم ثم اضغط جلب الكود)"
+    password = info.get("password")
+
+    lines = [
+        "✅ <b>تم شراء رقم تيليجرام</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"📱 الخدمة: <b>{service_name}</b>",
+        f"🆔 رقم الطلب: <code>#{order_id}</code>",
+        f"📊 الحالة: <b>{status}</b>",
+        f"📞 الرقم: <code>{phone}</code>",
+        f"🔐 الكود: <code>{code}</code>",
+    ]
+    if password:
+        lines.append(f"🔑 كلمة المرور / 2FA: <code>{password}</code>")
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━",
+        f"💵 السعر: <b>${price:.2f}</b>",
+        f"💰 الرصيد المتبقي: <b>${balance:.4f}</b>",
+        "",
+        "1️⃣ أدخل الرقم في تيليجرام واطلب الكود.",
+        "2️⃣ اضغط على <b>«📩 جلب الكود»</b> لاستلام الكود فوراً."
+    ])
+    return "\n".join(lines)
 
 
 def _execute_order(
@@ -775,6 +854,7 @@ def _execute_order(
     }
 
     api_res = call_api("add", params)
+    print(f"[DEBUG] add response: {api_res}", flush=True)
 
     if not isinstance(api_res, dict):
         bot.send_message(chat_id, "⚠️ لم يتم تنفيذ الطلب. لم يتم خصم رصيدك.")
@@ -786,34 +866,24 @@ def _execute_order(
         return
 
     user["balance"] = round(user["balance"] - price, 4)
-    order_id = api_res["order"]
+    order_id = str(api_res["order"])
+    info = _extract_order_details(api_res)
 
-    orders_meta[str(order_id)] = {
+    orders_meta[order_id] = {
         "user_id": from_user.id,
         "service_name": service_name,
-        "price": price
+        "price": price,
+        "phone": info.get("phone", ""),
+        "code": info.get("code", ""),
+        "password": info.get("password", ""),
     }
 
-    status = api_res.get("status", "قيد المعالجة")
-    extra_lines = []
-    for key in ("phone", "number", "code", "password", "2fa", "login_code"):
-        if api_res.get(key):
-            extra_lines.append(f"• <b>{key}</b>: <code>{api_res[key]}</code>")
-
-    extra_block = ""
-    if extra_lines:
-        extra_block = "\n📲 <b>بيانات الرقم / الدخول:</b>\n" + "\n".join(extra_lines) + "\n"
-
-    text = (
-        "✅ <b>تم حجز رقم تيليجرام بنجاح</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"📱 الرقم / الخدمة: <b>{service_name}</b>\n"
-        f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
-        f"📊 الحالة: <b>{status}</b>\n"
-        f"{extra_block}"
-        f"💵 المبلغ: <b>${price:.2f}</b>\n"
-        f"💰 الرصيد المتبقي: <b>${user['balance']:.4f}</b>\n\n"
-        "اضغط على <b>«🔄 تحديث الحالة»</b> لمتابعة الكود أو حالة الرقم."
+    text = _format_order_message(
+        order_id=order_id,
+        service_name=service_name,
+        price=price,
+        balance=user["balance"],
+        info=info
     )
 
     try:
@@ -929,7 +999,7 @@ def handle_purchase(call):
         )
         return
 
-    bot.answer_callback_query(call.id, "جاري تنفيذ الطلب...")
+    bot.answer_callback_query(call.id, "جاري شراء الرقم...")
     _execute_order(
         chat_id=call.message.chat.id,
         message_id=call.message.message_id,
@@ -942,25 +1012,66 @@ def handle_purchase(call):
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("ord_st|"))
-def handle_order_status(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith(("ord_code|", "ord_num|")))
+def handle_order_fetch(call):
     parts = call.data.split("|", 1)
     if len(parts) != 2:
         bot.answer_callback_query(call.id)
         return
 
-    order_id = parts[1]
-    bot.answer_callback_query(call.id, "جاري تحديث الحالة...")
-    result = call_api("status", {"order": order_id})
+    action_type, order_id = parts[0], parts[1]
+    prompt_msg = "جاري جلب الكود..." if action_type == "ord_code" else "جاري تحديث الرقم..."
+    bot.answer_callback_query(call.id, prompt_msg)
 
-    if isinstance(result, dict):
-        status = result.get("status", result)
+    result = call_api("status", {"order": order_id})
+    print(f"[DEBUG] {action_type} #{order_id}: {result}", flush=True)
+
+    if not isinstance(result, dict):
+        bot.send_message(call.message.chat.id, f"⚠️ تعذر جلب بيانات الطلب #{order_id}.")
+        return
+
+    meta = orders_meta.get(str(order_id), {})
+    info = _extract_order_details(result)
+
+    phone = info.get("phone") or meta.get("phone") or "غير متوفر"
+    code = info.get("code") or meta.get("code") or ""
+    password = info.get("password") or meta.get("password") or ""
+    status = info.get("status") or "تم التحديث"
+
+    meta["phone"] = phone
+    if code:
+        meta["code"] = code
+    if password:
+        meta["password"] = password
+    orders_meta[str(order_id)] = meta
+
+    if action_type == "ord_code":
+        if code:
+            msg = (
+                f"🔐 <b>كود الدخول للطلب #{order_id}</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📞 الرقم: <code>{phone}</code>\n"
+                f"📩 الكود: <code>{code}</code>"
+            )
+            if password:
+                msg += f"\n🔑 2FA: <code>{password}</code>"
+            bot.send_message(call.message.chat.id, msg)
+        else:
+            bot.send_message(
+                call.message.chat.id,
+                f"⏳ <b>الكود لم يصل بعد للطلب #{order_id}</b>\n"
+                f"📞 الرقم: <code>{phone}</code>\n"
+                f"📊 الحالة: <b>{status}</b>\n\n"
+                "تأكد أنك أدخلت الرقم في تيليجرام وطلبت الكود، ثم اضغط <b>«📩 جلب الكود»</b> مرة أخرى."
+            )
+    else:
         bot.send_message(
             call.message.chat.id,
-            f"📊 <b>حالة الطلب #{order_id}</b>\n<code>{status}</code>"
+            f"📱 <b>بيانات الرقم للطلب #{order_id}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📞 الرقم: <code>{phone}</code>\n"
+            f"📊 الحالة: <b>{status}</b>"
         )
-    else:
-        bot.send_message(call.message.chat.id, "⚠️ تعذر جلب حالة الطلب.")
 
 
 # ==============================
