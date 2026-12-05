@@ -49,47 +49,33 @@ CACHE_TTL = 600
 _cache_lock = threading.Lock()
 
 MAX_BUTTONS = 8
-ALL_SERVICES_PAGE_SIZE = 15
 MIN_DEPOSIT = 0.05
-
-ALL_SERVICES_CAT = "📋 كل الخدمات"
 
 CATEGORIES = [
     "🛒 حسابات تيليجرام جاهزة",
     "🔑 جلسات تيليجرام",
-    "💬 شحن تطبيقات الدردشة",
-    "⭐ اشتراكات VIP",
-    "🌟 نجوم تيليجرام",
-    "🚀 خدمات الرشق",
 ]
 
 CATEGORY_PROFIT = {
     "🛒 حسابات تيليجرام جاهزة": 0.04,
     "🔑 جلسات تيليجرام": 0.05,
-    "💬 شحن تطبيقات الدردشة": 0.04,
-    "⭐ اشتراكات VIP": 0.15,
-    "🌟 نجوم تيليجرام": 0.05,
-    "🚀 خدمات الرشق": 0.05,
 }
 
 CATEGORY_KEYWORDS = {
-    "🛒 حسابات تيليجرام جاهزة": ["account", "ready account", "حساب", "جاهز"],
-    "🔑 جلسات تيليجرام": ["session", "tdata", "string session", "جلسة", "جلسات"],
-    "💬 شحن تطبيقات الدردشة": [
-        "chat apps", "whatsapp", "bigo", "chamet",
-        "haki", "hawa", "hiya", "likee", "ahlan",
-        "شات", "دردشة"
+    "🛒 حسابات تيليجرام جاهزة": [
+        "telegram account", "telegram accounts",
+        "account", "ready account", "حساب", "جاهز"
     ],
-    "⭐ اشتراكات VIP": [
-        "subscription", "subscriptions", "vip",
-        "premium", "اشتراك", "اشتراكات", "بريميوم"
-    ],
-    "🌟 نجوم تيليجرام": ["telegram stars", "star", "stars", "نجمة", "نجوم"],
-    "🚀 خدمات الرشق": [
-        "followers", "subscribers", "views", "likes",
-        "comments", "reactions", "members", "boost", "رشق"
+    "🔑 جلسات تيليجرام": [
+        "session", "tdata", "string session",
+        "جلسة", "جلسات", "otp", "code via api"
     ],
 }
+
+TELEGRAM_ONLY_KEYWORDS = [
+    "telegram", "tdata", "session", "otp", "2fa",
+    "تيليجرام", "تليجرام", "حساب", "جلسة", "جلسات"
+]
 
 PAYMENT_METHODS = {
     "bybit": "🟡 Bybit",
@@ -136,6 +122,16 @@ def is_banned(user_id: int) -> bool:
     return get_user(user_id).get("banned", False)
 
 
+def get_item_rate(item: dict):
+    if not isinstance(item, dict):
+        return None
+    if "rate" in item and item["rate"] is not None:
+        return item["rate"]
+    if "price" in item and item["price"] is not None:
+        return item["price"]
+    return None
+
+
 def parse_price(raw_val) -> float:
     return float(str(raw_val if raw_val is not None else "0").replace("$", "").strip())
 
@@ -146,38 +142,34 @@ def calc_price(base_price: float, category_text: str = "") -> float:
     return round(base + profit, 2)
 
 
+def _item_haystack(item: dict) -> str:
+    name = str(item.get("name", "")).lower()
+    category = str(item.get("category", "")).lower()
+    service_type = str(item.get("type", "")).lower()
+    return f"{name} {category} {service_type}"
+
+
+def is_telegram_item(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    haystack = _item_haystack(item)
+    return any(word.lower() in haystack for word in TELEGRAM_ONLY_KEYWORDS)
+
+
 def matches_category(item: dict, category_text: str) -> bool:
+    if not is_telegram_item(item):
+        return False
+
     keywords = CATEGORY_KEYWORDS.get(category_text, [])
     if not keywords:
         return False
 
-    name = str(item.get("name", "")).lower()
-    category = str(item.get("category", "")).lower()
-    service_type = str(item.get("type", "")).lower()
-    haystack = f"{name} {category} {service_type}"
-
+    haystack = _item_haystack(item)
     return any(word.lower() in haystack for word in keywords)
 
 
-def detect_input_mode(category_text: str, service_name: str):
-    low_name = (service_name or "").lower()
-
-    if "النجوم" in category_text or "نجوم" in category_text:
-        return "username"
-    if "اشتراكات" in category_text:
-        return "username"
-    if "الرشق" in category_text:
-        return "link"
-    if "شات" in category_text or "دردشة" in category_text:
-        return "player_id"
-    if "player id" in low_name or "top-up by id" in low_name:
-        return "player_id"
-
-    return None
-
-
 def format_short_name(name: str, max_len: int = 45) -> str:
-    clean = " ".join(str(name or "خدمة").split())
+    clean = " ".join(str(name or "رقم تيليجرام").split())
     if len(clean) <= max_len:
         return clean
     return clean[:max_len - 1].rstrip() + "…"
@@ -237,21 +229,21 @@ def _background_cache_loop():
         time.sleep(CACHE_TTL)
 
 
-def get_all_valid_services(include_free: bool = True):
+def get_all_telegram_services(include_free: bool = True):
     data = get_cached_services(allow_live_fetch=False)
     if not isinstance(data, list):
         return []
 
     unique = {}
     for idx, item in enumerate(data):
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not is_telegram_item(item):
             continue
         service_id = item.get("service", item.get("id", idx))
         if service_id is None:
             continue
         if not include_free:
             try:
-                price = parse_price(item.get("price", 0))
+                price = parse_price(get_item_rate(item))
             except (ValueError, TypeError):
                 continue
             if price <= 0:
@@ -337,10 +329,7 @@ def guard_user(message) -> bool:
 def main_menu(user_id: int):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add("🛒 حسابات تيليجرام جاهزة", "🔑 جلسات تيليجرام")
-    kb.add("💬 شحن تطبيقات الدردشة", "⭐ اشتراكات VIP")
-    kb.add("🌟 نجوم تيليجرام", "🚀 خدمات الرشق")
-    kb.add(ALL_SERVICES_CAT, "💰 شحن الرصيد")
-    kb.add("👤 حسابي")
+    kb.add("💰 شحن الرصيد", "👤 حسابي")
 
     if is_admin(user_id):
         kb.add("🛠 لوحة الإدارة")
@@ -393,6 +382,7 @@ def start(message):
         message.chat.id,
         "✨ <b>أهلاً بك في Flash Number</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
+        "📱 متجر أرقام وحسابات تيليجرام\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
         f"💰 رصيدك: <b>${user['balance']:.2f}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -441,6 +431,7 @@ def handle_captcha(call):
         call.message.chat.id,
         "✨ <b>أهلاً بك في Flash Number</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
+        "📱 متجر أرقام وحسابات تيليجرام\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
         f"💰 رصيدك: <b>${user['balance']:.2f}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -468,7 +459,7 @@ def my_account(message):
 
 
 # ==============================
-# عرض الأقسام وجميع الخدمات
+# عرض الأقسام وأرقام تيليجرام
 # ==============================
 
 def show_services_page(chat_id, message_id, cat_idx, page=0):
@@ -480,7 +471,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
 
     if not isinstance(data, list):
         bot.edit_message_text(
-            "⏳ جاري تحميل الخدمات، حاول بعد ثوانٍ.",
+            "⏳ جاري تحميل أرقام تيليجرام، حاول بعد ثوانٍ.",
             chat_id,
             message_id
         )
@@ -497,7 +488,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         if service_id is None:
             continue
         try:
-            price = parse_price(item.get("price", 0))
+            price = parse_price(get_item_rate(item))
         except (ValueError, TypeError):
             continue
         if price <= 0:
@@ -508,7 +499,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
 
     if not services:
         bot.edit_message_text(
-            f"📭 لا توجد خدمات في قسم:\n{category_text}",
+            f"📭 لا توجد أرقام أو خدمات متاحة في قسم:\n{category_text}",
             chat_id,
             message_id
         )
@@ -531,9 +522,9 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         if len(callback.encode("utf-8")) > 64:
             continue
 
-        base_price = parse_price(item["price"])
+        base_price = parse_price(get_item_rate(item))
         final_price = calc_price(base_price, category_text)
-        name = format_short_name(item.get("name", "خدمة"), 40)
+        name = format_short_name(item.get("name", "رقم تيليجرام"), 40)
 
         kb.add(
             types.InlineKeyboardButton(
@@ -563,102 +554,13 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
 
     bot.edit_message_text(
         f"📌 <b>{category_text}</b>\n"
-        f"🛒 عدد الخدمات: {total}\n"
+        f"📱 عدد العناصر: {total}\n"
         f"📄 الصفحة: {page + 1} من {total_pages}\n\n"
-        "اختر الخدمة المطلوبة:",
+        "اختر الرقم أو الخدمة المطلوبة:",
         chat_id,
         message_id,
         reply_markup=kb
     )
-
-
-def show_all_services_page(chat_id, message_id, page=0):
-    services = get_all_valid_services(include_free=True)
-    if not services:
-        bot.edit_message_text(
-            "⏳ لا توجد خدمات في الكاش حاليًا. اضغط على «🔄 تحديث كاش الخدمات» أولاً.",
-            chat_id,
-            message_id
-        )
-        return
-
-    total = len(services)
-    total_pages = (total + ALL_SERVICES_PAGE_SIZE - 1) // ALL_SERVICES_PAGE_SIZE
-    if page < 0 or page >= total_pages:
-        return
-
-    start_idx = page * ALL_SERVICES_PAGE_SIZE
-    chunk = services[start_idx:start_idx + ALL_SERVICES_PAGE_SIZE]
-
-    lines = [
-        f"📋 <b>جميع الخدمات</b> ({total} خدمة)",
-        f"📄 الصفحة: <b>{page + 1}</b> من <b>{total_pages}</b>",
-        "━━━━━━━━━━━━━━━━━━"
-    ]
-
-    for idx, item in enumerate(chunk, start=start_idx + 1):
-        sid = item.get("service", item.get("id"))
-        name = format_short_name(item.get("name", "خدمة"), 50)
-        try:
-            base_price = parse_price(item.get("price", 0))
-        except (ValueError, TypeError):
-            base_price = 0.0
-        final_price = calc_price(base_price, "")
-        lines.append(f"{idx}. <code>[{sid}]</code> {name} — <b>${final_price:.2f}</b>")
-
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    nav = []
-    if page > 0:
-        nav.append(
-            types.InlineKeyboardButton("⬅️ السابق", callback_data=f"allsvc|{page - 1}")
-        )
-    if page + 1 < total_pages:
-        nav.append(
-            types.InlineKeyboardButton("التالي ➡️", callback_data=f"allsvc|{page + 1}")
-        )
-    if nav:
-        kb.row(*nav)
-
-    bot.edit_message_text(
-        "\n".join(lines),
-        chat_id,
-        message_id,
-        reply_markup=kb
-    )
-
-
-@bot.message_handler(commands=["allservices"])
-@bot.message_handler(func=lambda m: m.text == ALL_SERVICES_CAT)
-def all_services_handler(message):
-    if not guard_user(message):
-        return
-
-    wait = bot.send_message(message.chat.id, "⏳ جاري تجهيز جميع الخدمات...")
-    if not get_all_valid_services(include_free=True):
-        threading.Thread(
-            target=lambda: get_cached_services(force_refresh=True, allow_live_fetch=True),
-            daemon=True
-        ).start()
-        bot.edit_message_text(
-            "🔄 جاري جلب الخدمات من المزود... أعد المحاولة بعد ثوانٍ.",
-            message.chat.id,
-            wait.message_id
-        )
-        return
-
-    show_all_services_page(message.chat.id, wait.message_id, 0)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("allsvc|"))
-def all_services_pagination(call):
-    try:
-        page = int(call.data.split("|", 1)[1])
-    except ValueError:
-        bot.answer_callback_query(call.id)
-        return
-
-    bot.answer_callback_query(call.id)
-    show_all_services_page(call.message.chat.id, call.message.message_id, page)
 
 
 @bot.message_handler(commands=["raw5"])
@@ -683,9 +585,9 @@ def dump_all_services(message):
     if not is_admin(message.from_user.id):
         return
 
-    services = get_all_valid_services(include_free=True)
+    services = get_all_telegram_services(include_free=True)
     if not services:
-        bot.reply_to(message, "لا توجد خدمات في الكاش.")
+        bot.reply_to(message, "لا توجد خدمات تيليجرام في الكاش.")
         return
 
     batch_size = 25
@@ -696,8 +598,8 @@ def dump_all_services(message):
             sid = item.get("service", item.get("id"))
             name = item.get("name", "")
             cat = item.get("category", "")
-            price = item.get("price", "")
-            lines.append(f"{idx}. [{sid}] {name} | {cat} | ${price}")
+            rate = get_item_rate(item)
+            lines.append(f"{idx}. [{sid}] {name} | {cat} | ${rate}")
         bot.send_message(message.chat.id, "\n".join(lines))
         time.sleep(0.4)
 
@@ -708,7 +610,7 @@ def category_handler(message):
         return
 
     cat_idx = CATEGORIES.index(message.text)
-    wait = bot.send_message(message.chat.id, "⏳ جاري تحميل الخدمات...")
+    wait = bot.send_message(message.chat.id, "⏳ جاري تحميل أرقام تيليجرام...")
     data = get_cached_services(allow_live_fetch=False)
 
     if not isinstance(data, list):
@@ -768,8 +670,6 @@ def _execute_order(
     service_name,
     category_text,
     price,
-    input_value=None,
-    input_mode=None,
     quantity=1
 ):
     user = get_user(from_user.id)
@@ -792,13 +692,6 @@ def _execute_order(
         "external_id": uuid.uuid4().hex[:16]
     }
 
-    if input_value and input_mode == "link":
-        params["link"] = input_value
-    elif input_value and input_mode == "username":
-        params["username"] = input_value
-    elif input_value and input_mode == "player_id":
-        params["player_id"] = input_value
-
     api_res = call_api("add", params)
 
     if not isinstance(api_res, dict):
@@ -820,14 +713,25 @@ def _execute_order(
     }
 
     status = api_res.get("status", "قيد المعالجة")
+    extra_lines = []
+    for key in ("phone", "number", "code", "password", "2fa", "login_code"):
+        if api_res.get(key):
+            extra_lines.append(f"• <b>{key}</b>: <code>{api_res[key]}</code>")
+
+    extra_block = ""
+    if extra_lines:
+        extra_block = "\n📲 <b>بيانات الرقم / الدخول:</b>\n" + "\n".join(extra_lines) + "\n"
+
     text = (
-        "✅ <b>تم تسجيل طلبك بنجاح</b>\n"
+        "✅ <b>تم حجز رقم تيليجرام بنجاح</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"🛒 الخدمة: <b>{service_name}</b>\n"
+        f"📱 الرقم / الخدمة: <b>{service_name}</b>\n"
         f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
         f"📊 الحالة: <b>{status}</b>\n"
+        f"{extra_block}"
         f"💵 المبلغ: <b>${price:.2f}</b>\n"
-        f"💰 الرصيد المتبقي: <b>${user['balance']:.2f}</b>"
+        f"💰 الرصيد المتبقي: <b>${user['balance']:.2f}</b>\n\n"
+        "اضغط على <b>«🔄 تحديث الحالة»</b> لمتابعة الكود أو حالة الرقم."
     )
 
     try:
@@ -843,6 +747,38 @@ def _execute_order(
             text,
             reply_markup=_order_actions_keyboard(order_id)
         )
+
+    username_text = f"@{from_user.username}" if getattr(from_user, "username", None) else "لا يوجد"
+    buyer_name = from_user.first_name or "مستخدم"
+
+    if int(from_user.id) != ADMIN_ID:
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                "🛒 <b>عملية شراء رقم تيليجرام ناجحة</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"👤 العميل: {buyer_name} ({username_text})\n"
+                f"🆔 ID: <code>{from_user.id}</code>\n"
+                f"📱 الخدمة: <b>{service_name}</b>\n"
+                f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
+                f"💵 السعر: <b>${price:.2f}</b>\n"
+                f"💰 رصيد العميل الحالي: <b>${user['balance']:.2f}</b>"
+            )
+        except Exception as e:
+            print(f"Admin order notify error: {e}", flush=True)
+
+    try:
+        bot.send_message(
+            ACTIVATIONS_CHANNEL,
+            "⚡ <b>تم بيع رقم تيليجرام بنجاح</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📱 الخدمة: <b>{service_name}</b>\n"
+            f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
+            f"👤 المشتري: <code>{from_user.id}</code>\n"
+            f"💵 السعر: <b>${price:.2f}</b>"
+        )
+    except Exception as e:
+        print(f"Channel order notify error: {e}", flush=True)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("buy|"))
@@ -891,7 +827,7 @@ def handle_purchase(call):
         return
 
     try:
-        base_price = parse_price(target.get("price", 0))
+        base_price = parse_price(get_item_rate(target))
     except (ValueError, TypeError):
         bot.answer_callback_query(call.id, "سعر الخدمة غير صالح", show_alert=True)
         return
@@ -901,7 +837,7 @@ def handle_purchase(call):
         return
 
     price = calc_price(base_price, category_text)
-    service_name = str(target.get("name", f"خدمة {service_id}"))
+    service_name = str(target.get("name", f"رقم تيليجرام {service_id}"))
 
     if user["balance"] < price:
         bot.answer_callback_query(
@@ -909,36 +845,6 @@ def handle_purchase(call):
             f"رصيدك غير كافٍ. المطلوب ${price:.2f}",
             show_alert=True
         )
-        return
-
-    input_mode = detect_input_mode(category_text, service_name)
-
-    if input_mode:
-        prompts = {
-            "username": "أرسل يوزر المستلم، مثال: @username",
-            "link": "أرسل رابط المنشور أو القناة المطلوب تنفيذ الخدمة عليها",
-            "player_id": "أرسل Player ID الخاص بالحساب"
-        }
-
-        bot.answer_callback_query(call.id, "أرسل البيانات المطلوبة")
-        prompt = bot.edit_message_text(
-            f"🛒 <b>{service_name}</b>\n"
-            f"💵 السعر: <b>${price:.2f}</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"{prompts[input_mode]}",
-            call.message.chat.id,
-            call.message.message_id
-        )
-
-        pending_deposits.pop(user_id, None)
-        awaiting_input[user_id] = {
-            "service_id": service_id,
-            "service_name": service_name,
-            "category_text": category_text,
-            "price": price,
-            "mode": input_mode,
-            "prompt_msg_id": prompt.message_id
-        }
         return
 
     bot.answer_callback_query(call.id, "جاري تنفيذ الطلب...")
@@ -950,40 +856,6 @@ def handle_purchase(call):
         service_name=service_name,
         category_text=category_text,
         price=price,
-        quantity=1
-    )
-
-
-@bot.message_handler(func=lambda m: m.from_user.id in awaiting_input)
-def handle_custom_order_input(message):
-    user_id = message.from_user.id
-    ctx = awaiting_input.pop(user_id, None)
-
-    if not ctx or is_banned(user_id):
-        return
-
-    value = (message.text or "").strip()
-    if not value:
-        bot.reply_to(message, "❌ أرسل قيمة صحيحة.")
-        return
-
-    if ctx["mode"] == "username":
-        value = value.lstrip("@")
-        if not value:
-            bot.reply_to(message, "❌ اليوزر غير صحيح.")
-            return
-        value = "@" + value
-
-    _execute_order(
-        chat_id=message.chat.id,
-        message_id=ctx["prompt_msg_id"],
-        from_user=message.from_user,
-        service_id=ctx["service_id"],
-        service_name=ctx["service_name"],
-        category_text=ctx["category_text"],
-        price=ctx["price"],
-        input_value=value,
-        input_mode=ctx["mode"],
         quantity=1
     )
 
@@ -1183,7 +1055,7 @@ def accept_deposit(call):
             ACTIVATIONS_CHANNEL,
             "✅ <b>تم تأكيد شحن رصيد جديد</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 العملية: <code>{deposit_id}</code>\n"
+            f"🆔 رقم العملية: <code>{deposit_id}</code>\n"
             f"👤 المستخدم: <code>{deposit['user_id']}</code>\n"
             f"💵 المبلغ: <b>${deposit['amount']:.2f}</b>\n"
             f"💳 الوسيلة: {PAYMENT_METHODS[deposit['method']]}"
