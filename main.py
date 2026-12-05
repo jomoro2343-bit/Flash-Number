@@ -47,7 +47,10 @@ CACHE_TTL = 600
 _cache_lock = threading.Lock()
 
 MAX_BUTTONS = 8
+ALL_SERVICES_PAGE_SIZE = 15
 MIN_DEPOSIT = 0.05
+
+ALL_SERVICES_CAT = "📋 كل الخدمات"
 
 CATEGORIES = [
     "🛒 حسابات تيليجرام جاهزة",
@@ -128,6 +131,10 @@ def is_admin(user_id: int) -> bool:
 
 def is_banned(user_id: int) -> bool:
     return get_user(user_id).get("banned", False)
+
+
+def parse_price(raw_val) -> float:
+    return float(str(raw_val if raw_val is not None else "0").replace("$", "").strip())
 
 
 def calc_price(base_price: float, category_text: str = "") -> float:
@@ -226,6 +233,29 @@ def _background_cache_loop():
         time.sleep(CACHE_TTL)
 
 
+def get_all_valid_services(include_free: bool = False):
+    data = get_cached_services(allow_live_fetch=False)
+    if not isinstance(data, list):
+        return []
+
+    unique = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        service_id = item.get("service", item.get("id"))
+        if service_id is None:
+            continue
+        try:
+            price = parse_price(item.get("price", 0))
+        except (ValueError, TypeError):
+            continue
+        if (not include_free and price <= 0) or (include_free and price < 0):
+            continue
+        unique[str(service_id)] = item
+
+    return list(unique.values())
+
+
 def check_mandatory_sub(user_id: int) -> bool:
     for channel in mandatory_channels:
         try:
@@ -269,7 +299,8 @@ def main_menu(user_id: int):
     kb.add("🛒 حسابات تيليجرام جاهزة", "🔑 جلسات تيليجرام")
     kb.add("💬 شحن تطبيقات الدردشة", "⭐ اشتراكات VIP")
     kb.add("🌟 نجوم تيليجرام", "🚀 خدمات الرشق")
-    kb.add("💰 شحن الرصيد", "👤 حسابي")
+    kb.add(ALL_SERVICES_CAT, "💰 شحن الرصيد")
+    kb.add("👤 حسابي")
 
     if is_admin(user_id):
         kb.add("🛠 لوحة الإدارة")
@@ -349,7 +380,7 @@ def my_account(message):
 
 
 # ==============================
-# عرض الأقسام والخدمات
+# عرض الأقسام وجميع الخدمات
 # ==============================
 
 def show_services_page(chat_id, message_id, cat_idx, page=0):
@@ -378,7 +409,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         if service_id is None:
             continue
         try:
-            price = float(item.get("price", 0))
+            price = parse_price(item.get("price", 0))
         except (ValueError, TypeError):
             continue
         if price <= 0:
@@ -412,7 +443,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         if len(callback.encode("utf-8")) > 64:
             continue
 
-        base_price = float(item["price"])
+        base_price = parse_price(item["price"])
         final_price = calc_price(base_price, category_text)
         name = format_short_name(item.get("name", "خدمة"), 40)
 
@@ -451,6 +482,116 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         message_id,
         reply_markup=kb
     )
+
+
+def show_all_services_page(chat_id, message_id, page=0):
+    services = get_all_valid_services(include_free=False)
+    if not services:
+        bot.edit_message_text(
+            "⏳ لا توجد خدمات في الكاش حاليًا. اضغط على «🔄 تحديث كاش الخدمات» أولاً.",
+            chat_id,
+            message_id
+        )
+        return
+
+    total = len(services)
+    total_pages = (total + ALL_SERVICES_PAGE_SIZE - 1) // ALL_SERVICES_PAGE_SIZE
+    if page < 0 or page >= total_pages:
+        return
+
+    start_idx = page * ALL_SERVICES_PAGE_SIZE
+    chunk = services[start_idx:start_idx + ALL_SERVICES_PAGE_SIZE]
+
+    lines = [
+        f"📋 <b>جميع الخدمات</b> ({total} خدمة)",
+        f"📄 الصفحة: <b>{page + 1}</b> من <b>{total_pages}</b>",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+
+    for idx, item in enumerate(chunk, start=start_idx + 1):
+        sid = item.get("service", item.get("id"))
+        name = format_short_name(item.get("name", "خدمة"), 50)
+        base_price = parse_price(item.get("price", 0))
+        final_price = calc_price(base_price, "")
+        lines.append(f"{idx}. <code>[{sid}]</code> {name} — <b>${final_price:.2f}</b>")
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    nav = []
+    if page > 0:
+        nav.append(
+            types.InlineKeyboardButton("⬅️ السابق", callback_data=f"allsvc|{page - 1}")
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            types.InlineKeyboardButton("التالي ➡️", callback_data=f"allsvc|{page + 1}")
+        )
+    if nav:
+        kb.row(*nav)
+
+    bot.edit_message_text(
+        "\n".join(lines),
+        chat_id,
+        message_id,
+        reply_markup=kb
+    )
+
+
+@bot.message_handler(commands=["allservices"])
+@bot.message_handler(func=lambda m: m.text == ALL_SERVICES_CAT)
+def all_services_handler(message):
+    if not guard_user(message):
+        return
+
+    wait = bot.send_message(message.chat.id, "⏳ جاري تجهيز جميع الخدمات...")
+    if not get_all_valid_services(include_free=False):
+        threading.Thread(
+            target=lambda: get_cached_services(force_refresh=True, allow_live_fetch=True),
+            daemon=True
+        ).start()
+        bot.edit_message_text(
+            "🔄 جاري جلب الخدمات من المزود... أعد المحاولة بعد ثوانٍ.",
+            message.chat.id,
+            wait.message_id
+        )
+        return
+
+    show_all_services_page(message.chat.id, wait.message_id, 0)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("allsvc|"))
+def all_services_pagination(call):
+    try:
+        page = int(call.data.split("|", 1)[1])
+    except ValueError:
+        bot.answer_callback_query(call.id)
+        return
+
+    bot.answer_callback_query(call.id)
+    show_all_services_page(call.message.chat.id, call.message.message_id, page)
+
+
+@bot.message_handler(commands=["dump_services"])
+def dump_all_services(message):
+    if not is_admin(message.from_user.id):
+        return
+
+    services = get_all_valid_services(include_free=True)
+    if not services:
+        bot.reply_to(message, "لا توجد خدمات في الكاش.")
+        return
+
+    batch_size = 25
+    for i in range(0, len(services), batch_size):
+        batch = services[i:i + batch_size]
+        lines = []
+        for idx, item in enumerate(batch, start=i + 1):
+            sid = item.get("service", item.get("id"))
+            name = item.get("name", "")
+            cat = item.get("category", "")
+            price = item.get("price", "")
+            lines.append(f"{idx}. [{sid}] {name} | {cat} | ${price}")
+        bot.send_message(message.chat.id, "\n".join(lines))
+        time.sleep(0.4)
 
 
 @bot.message_handler(func=lambda m: m.text in CATEGORIES)
@@ -642,7 +783,7 @@ def handle_purchase(call):
         return
 
     try:
-        base_price = float(target.get("price", 0))
+        base_price = parse_price(target.get("price", 0))
     except (ValueError, TypeError):
         bot.answer_callback_query(call.id, "سعر الخدمة غير صالح", show_alert=True)
         return
