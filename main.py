@@ -1,4 +1,5 @@
 import os
+import random
 import threading
 import time
 import uuid
@@ -41,6 +42,7 @@ pending_deposits = {}
 admin_state = {}
 awaiting_input = {}
 orders_meta = {}
+captcha_challenges = {}
 
 services_cache = {"data": None, "timestamp": 0}
 CACHE_TTL = 600
@@ -121,6 +123,7 @@ def get_user(user_id: int) -> dict:
             "balance": 0.0,
             "banned": False,
             "subscriptions": [],
+            "captcha_verified": False,
         }
     return users_db[user_id]
 
@@ -190,10 +193,10 @@ def call_api(action: str, params: dict = None):
         response.raise_for_status()
         return response.json()
     except requests.Timeout:
-        print(f"API Timeout: {action}")
+        print(f"API Timeout: {action}", flush=True)
         return {"error": "انتهت مهلة الاتصال بالسيرفر"}
     except Exception as error:
-        print(f"API Error ({action}): {error}")
+        print(f"API Error ({action}): {error}", flush=True)
         return {"error": "تعذر الاتصال بالمزود"}
 
 
@@ -211,6 +214,7 @@ def get_cached_services(force_refresh: bool = False, allow_live_fetch: bool = Tr
             return services_cache["data"]
 
     data = call_api("services")
+    print(f"[DEBUG] services type={type(data).__name__}, preview={str(data)[:250]}", flush=True)
 
     with _cache_lock:
         if isinstance(data, list):
@@ -229,28 +233,29 @@ def _background_cache_loop():
         try:
             get_cached_services(force_refresh=True, allow_live_fetch=True)
         except Exception as error:
-            print(f"Cache error: {error}")
+            print(f"Cache error: {error}", flush=True)
         time.sleep(CACHE_TTL)
 
 
-def get_all_valid_services(include_free: bool = False):
+def get_all_valid_services(include_free: bool = True):
     data = get_cached_services(allow_live_fetch=False)
     if not isinstance(data, list):
         return []
 
     unique = {}
-    for item in data:
+    for idx, item in enumerate(data):
         if not isinstance(item, dict):
             continue
-        service_id = item.get("service", item.get("id"))
+        service_id = item.get("service", item.get("id", idx))
         if service_id is None:
             continue
-        try:
-            price = parse_price(item.get("price", 0))
-        except (ValueError, TypeError):
-            continue
-        if (not include_free and price <= 0) or (include_free and price < 0):
-            continue
+        if not include_free:
+            try:
+                price = parse_price(item.get("price", 0))
+            except (ValueError, TypeError):
+                continue
+            if price <= 0:
+                continue
         unique[str(service_id)] = item
 
     return list(unique.values())
@@ -267,12 +272,47 @@ def check_mandatory_sub(user_id: int) -> bool:
     return True
 
 
+def send_captcha(chat_id: int, user_id: int):
+    a = random.randint(1, 9)
+    b = random.randint(1, 9)
+    correct = a + b
+
+    options = {correct}
+    while len(options) < 3:
+        candidate = correct + random.randint(-4, 4)
+        if candidate >= 0 and candidate != correct:
+            options.add(candidate)
+
+    choices = list(options)
+    random.shuffle(choices)
+    captcha_challenges[user_id] = correct
+
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(*[
+        types.InlineKeyboardButton(str(val), callback_data=f"cap|{val}")
+        for val in choices
+    ])
+
+    bot.send_message(
+        chat_id,
+        "🤖 <b>تحقق الكابتشا</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"ما ناتج: <b>{a} + {b}</b>؟\n"
+        "اختر الإجابة الصحيحة للمتابعة:",
+        reply_markup=kb
+    )
+
+
 def guard_user(message) -> bool:
     user_id = message.from_user.id
     user = get_user(user_id)
 
     if user.get("banned"):
         bot.send_message(message.chat.id, "🚫 تم حظر حسابك من استخدام البوت.")
+        return False
+
+    if not is_admin(user_id) and not user.get("captcha_verified"):
+        send_captcha(message.chat.id, user_id)
         return False
 
     if not is_admin(user_id) and not check_mandatory_sub(user_id):
@@ -321,7 +361,7 @@ def admin_menu():
 
 
 # ==============================
-# البداية وحسابي
+# البداية والكابتشا وحسابي
 # ==============================
 
 @bot.message_handler(commands=["start"])
@@ -351,6 +391,54 @@ def start(message):
 
     bot.send_message(
         message.chat.id,
+        "✨ <b>أهلاً بك في Flash Number</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 معرفك: <code>{user_id}</code>\n"
+        f"💰 رصيدك: <b>${user['balance']:.2f}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "اختر القسم المطلوب:",
+        reply_markup=main_menu(user_id)
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cap|"))
+def handle_captcha(call):
+    user_id = call.from_user.id
+    if is_banned(user_id):
+        bot.answer_callback_query(call.id, "حسابك محظور", show_alert=True)
+        return
+
+    expected = captcha_challenges.get(user_id)
+    if expected is None:
+        bot.answer_callback_query(call.id, "انتهت صلاحية الكابتشا، أرسل /start", show_alert=True)
+        return
+
+    try:
+        chosen = int(call.data.split("|", 1)[1])
+    except ValueError:
+        bot.answer_callback_query(call.id, "اختيار غير صحيح", show_alert=True)
+        return
+
+    if chosen != expected:
+        bot.answer_callback_query(call.id, "❌ إجابة خاطئة، حاول مرة أخرى", show_alert=True)
+        send_captcha(call.message.chat.id, user_id)
+        return
+
+    captcha_challenges.pop(user_id, None)
+    get_user(user_id)["captcha_verified"] = True
+    bot.answer_callback_query(call.id, "✅ تم التحقق بنجاح")
+
+    try:
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+
+    if not guard_user(call.message):
+        return
+
+    user = get_user(user_id)
+    bot.send_message(
+        call.message.chat.id,
         "✨ <b>أهلاً بك في Flash Number</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
@@ -485,7 +573,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
 
 
 def show_all_services_page(chat_id, message_id, page=0):
-    services = get_all_valid_services(include_free=False)
+    services = get_all_valid_services(include_free=True)
     if not services:
         bot.edit_message_text(
             "⏳ لا توجد خدمات في الكاش حاليًا. اضغط على «🔄 تحديث كاش الخدمات» أولاً.",
@@ -511,7 +599,10 @@ def show_all_services_page(chat_id, message_id, page=0):
     for idx, item in enumerate(chunk, start=start_idx + 1):
         sid = item.get("service", item.get("id"))
         name = format_short_name(item.get("name", "خدمة"), 50)
-        base_price = parse_price(item.get("price", 0))
+        try:
+            base_price = parse_price(item.get("price", 0))
+        except (ValueError, TypeError):
+            base_price = 0.0
         final_price = calc_price(base_price, "")
         lines.append(f"{idx}. <code>[{sid}]</code> {name} — <b>${final_price:.2f}</b>")
 
@@ -543,7 +634,7 @@ def all_services_handler(message):
         return
 
     wait = bot.send_message(message.chat.id, "⏳ جاري تجهيز جميع الخدمات...")
-    if not get_all_valid_services(include_free=False):
+    if not get_all_valid_services(include_free=True):
         threading.Thread(
             target=lambda: get_cached_services(force_refresh=True, allow_live_fetch=True),
             daemon=True
@@ -568,6 +659,23 @@ def all_services_pagination(call):
 
     bot.answer_callback_query(call.id)
     show_all_services_page(call.message.chat.id, call.message.message_id, page)
+
+
+@bot.message_handler(commands=["raw5"])
+def raw_five_services(message):
+    if not is_admin(message.from_user.id):
+        return
+
+    data = get_cached_services(allow_live_fetch=False)
+    if not isinstance(data, list) or not data:
+        bot.reply_to(message, "الكاش فارغ أو ليس قائمة.")
+        return
+
+    preview = []
+    for item in data[:5]:
+        preview.append(str(item)[:350])
+
+    bot.send_message(message.chat.id, "\n\n".join(preview))
 
 
 @bot.message_handler(commands=["dump_services"])
@@ -1067,8 +1175,21 @@ def accept_deposit(call):
             f"💵 المبلغ: ${deposit['amount']:.2f}\n"
             f"💰 رصيدك الحالي: ${user['balance']:.2f}"
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"User notify error: {e}", flush=True)
+
+    try:
+        bot.send_message(
+            ACTIVATIONS_CHANNEL,
+            "✅ <b>تم تأكيد شحن رصيد جديد</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 العملية: <code>{deposit_id}</code>\n"
+            f"👤 المستخدم: <code>{deposit['user_id']}</code>\n"
+            f"💵 المبلغ: <b>${deposit['amount']:.2f}</b>\n"
+            f"💳 الوسيلة: {PAYMENT_METHODS[deposit['method']]}"
+        )
+    except Exception as e:
+        print(f"Activations channel send error: {e}", flush=True)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("dep_reject|"))
@@ -1359,7 +1480,7 @@ def show_pending_deposits(message):
 # ==============================
 
 def start_bot():
-    print("Flash Number Bot Started...")
+    print("Flash Number Bot Started...", flush=True)
     threading.Thread(target=_background_cache_loop, daemon=True).start()
 
     while True:
@@ -1370,7 +1491,7 @@ def start_bot():
                 long_polling_timeout=30
             )
         except Exception as error:
-            print("Bot Error:", error)
+            print("Bot Error:", error, flush=True)
             time.sleep(5)
 
 
