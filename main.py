@@ -26,6 +26,7 @@ if not API_KEY:
 MAIN_CHANNEL = "@Flash_number22"
 ACTIVATIONS_CHANNEL = "@flash_number223"
 FREE_MONEY_CHANNEL = "@freemoney2223"
+SUPPORT_USERNAME = "@Flash_Support10"
 
 mandatory_channels = [
     MAIN_CHANNEL,
@@ -49,7 +50,9 @@ CACHE_TTL = 600
 _cache_lock = threading.Lock()
 
 MAX_BUTTONS = 8
+MAX_BASE_RATE = 0.50
 MIN_DEPOSIT = 0.05
+REFERRAL_REWARD = 0.005
 
 CATEGORIES = [
     "🛒 حسابات تيليجرام جاهزة",
@@ -110,7 +113,12 @@ def get_user(user_id: int) -> dict:
             "banned": False,
             "subscriptions": [],
             "captcha_verified": False,
+            "referred_by": None,
+            "referrals_count": 0,
         }
+    else:
+        users_db[user_id].setdefault("referred_by", None)
+        users_db[user_id].setdefault("referrals_count", 0)
     return users_db[user_id]
 
 
@@ -329,7 +337,8 @@ def guard_user(message) -> bool:
 def main_menu(user_id: int):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add("🛒 حسابات تيليجرام جاهزة", "🔑 جلسات تيليجرام")
-    kb.add("💰 شحن الرصيد", "👤 حسابي")
+    kb.add("💰 شحن الرصيد", "🔗 رابط الإحالة")
+    kb.add("👤 حسابي", "💬 الدعم الفني")
 
     if is_admin(user_id):
         kb.add("🛠 لوحة الإدارة")
@@ -350,7 +359,7 @@ def admin_menu():
 
 
 # ==============================
-# البداية والكابتشا وحسابي
+# البداية والكابتشا وحسابي والإحالة والدعم
 # ==============================
 
 @bot.message_handler(commands=["start"])
@@ -362,6 +371,30 @@ def start(message):
 
     is_new = user_id not in users_db
     user = get_user(user_id)
+
+    parts = (message.text or "").split(maxsplit=1)
+    ref_arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if is_new and ref_arg.startswith("ref_"):
+        raw_ref_id = ref_arg.replace("ref_", "", 1).strip()
+        if raw_ref_id.isdigit():
+            referrer_id = int(raw_ref_id)
+            if referrer_id != user_id and not get_user(referrer_id).get("banned"):
+                referrer = get_user(referrer_id)
+                user["referred_by"] = referrer_id
+                referrer["balance"] = round(referrer["balance"] + REFERRAL_REWARD, 4)
+                referrer["referrals_count"] = referrer.get("referrals_count", 0) + 1
+                try:
+                    bot.send_message(
+                        referrer_id,
+                        "🎁 <b>إحالة جديدة ناجحة!</b>\n"
+                        "━━━━━━━━━━━━━━━━━━\n"
+                        f"👤 العضو الجديد: <code>{user_id}</code>\n"
+                        f"💵 مكافأتك: <b>+${REFERRAL_REWARD:.3f}</b>\n"
+                        f"💰 رصيدك الحالي: <b>${referrer['balance']:.4f}</b>"
+                    )
+                except Exception:
+                    pass
 
     if is_new and not is_admin(user_id):
         try:
@@ -384,7 +417,7 @@ def start(message):
         "━━━━━━━━━━━━━━━━━━\n"
         "📱 متجر أرقام وحسابات تيليجرام\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
-        f"💰 رصيدك: <b>${user['balance']:.2f}</b>\n"
+        f"💰 رصيدك: <b>${user['balance']:.4f}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "اختر القسم المطلوب:",
         reply_markup=main_menu(user_id)
@@ -433,10 +466,55 @@ def handle_captcha(call):
         "━━━━━━━━━━━━━━━━━━\n"
         "📱 متجر أرقام وحسابات تيليجرام\n"
         f"🆔 معرفك: <code>{user_id}</code>\n"
-        f"💰 رصيدك: <b>${user['balance']:.2f}</b>\n"
+        f"💰 رصيدك: <b>${user['balance']:.4f}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "اختر القسم المطلوب:",
         reply_markup=main_menu(user_id)
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "🔗 رابط الإحالة")
+def referral_link_handler(message):
+    if not guard_user(message):
+        return
+
+    user_id = message.from_user.id
+    user = get_user(user_id)
+    bot_username = bot.get_me().username
+    ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
+
+    bot.send_message(
+        message.chat.id,
+        "🔗 <b>نظام الإحالة في Flash Number</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"💵 مكافأة كل إحالة: <b>${REFERRAL_REWARD:.3f}</b>\n"
+        f"👥 عدد إحالاتك: <b>{user.get('referrals_count', 0)}</b>\n\n"
+        "شارك رابطك الخاص مع أصدقائك:\n"
+        f"<code>{ref_link}</code>"
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "💬 الدعم الفني")
+def support_handler(message):
+    if not guard_user(message):
+        return
+
+    clean_username = SUPPORT_USERNAME.lstrip("@")
+    kb = types.InlineKeyboardMarkup()
+    kb.add(
+        types.InlineKeyboardButton(
+            "📩 مراسلة الدعم الفني",
+            url=f"https://t.me/{clean_username}"
+        )
+    )
+
+    bot.send_message(
+        message.chat.id,
+        "💬 <b>الدعم الفني — Flash Number</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "في حال واجهتك مشكلة في الشحن أو الطلبات، تواصل معنا مباشرة:\n"
+        f"👤 حساب الدعم: <b>{SUPPORT_USERNAME}</b>",
+        reply_markup=kb
     )
 
 
@@ -453,7 +531,8 @@ def my_account(message):
         "👤 <b>معلومات حسابك</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🆔 الآيدي: <code>{user_id}</code>\n"
-        f"💰 الرصيد: <b>${user['balance']:.2f}</b>\n"
+        f"💰 الرصيد: <b>${user['balance']:.4f}</b>\n"
+        f"👥 الإحالات: <b>{user.get('referrals_count', 0)}</b>\n"
         f"⭐ الاشتراكات: {len(user.get('subscriptions', []))}"
     )
 
@@ -491,15 +570,18 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
             price = parse_price(get_item_rate(item))
         except (ValueError, TypeError):
             continue
-        if price <= 0:
+        if price <= 0 or price > MAX_BASE_RATE:
             continue
         unique[str(service_id)] = item
 
-    services = list(unique.values())
+    services = sorted(
+        unique.values(),
+        key=lambda x: parse_price(get_item_rate(x))
+    )
 
     if not services:
         bot.edit_message_text(
-            f"📭 لا توجد أرقام أو خدمات متاحة في قسم:\n{category_text}",
+            f"📭 لا توجد أرقام رخيصة متاحة حالياً في قسم:\n{category_text}",
             chat_id,
             message_id
         )
@@ -553,7 +635,7 @@ def show_services_page(chat_id, message_id, cat_idx, page=0):
         kb.row(*navigation)
 
     bot.edit_message_text(
-        f"📌 <b>{category_text}</b>\n"
+        f"📌 <b>{category_text}</b> (مرتبة من الأرخص)\n"
         f"📱 عدد العناصر: {total}\n"
         f"📄 الصفحة: {page + 1} من {total_pages}\n\n"
         "اختر الرقم أو الخدمة المطلوبة:",
@@ -681,7 +763,7 @@ def _execute_order(
         bot.send_message(
             chat_id,
             "❌ <b>رصيدك غير كافٍ</b>\n"
-            f"المتاح: ${user['balance']:.2f}\n"
+            f"المتاح: ${user['balance']:.4f}\n"
             f"المطلوب: ${price:.2f}"
         )
         return
@@ -703,7 +785,7 @@ def _execute_order(
         bot.send_message(chat_id, f"⚠️ {error}\n💰 رصيدك لم يتغير.")
         return
 
-    user["balance"] = round(user["balance"] - price, 2)
+    user["balance"] = round(user["balance"] - price, 4)
     order_id = api_res["order"]
 
     orders_meta[str(order_id)] = {
@@ -730,7 +812,7 @@ def _execute_order(
         f"📊 الحالة: <b>{status}</b>\n"
         f"{extra_block}"
         f"💵 المبلغ: <b>${price:.2f}</b>\n"
-        f"💰 الرصيد المتبقي: <b>${user['balance']:.2f}</b>\n\n"
+        f"💰 الرصيد المتبقي: <b>${user['balance']:.4f}</b>\n\n"
         "اضغط على <b>«🔄 تحديث الحالة»</b> لمتابعة الكود أو حالة الرقم."
     )
 
@@ -762,7 +844,7 @@ def _execute_order(
                 f"📱 الخدمة: <b>{service_name}</b>\n"
                 f"🆔 رقم الطلب: <code>#{order_id}</code>\n"
                 f"💵 السعر: <b>${price:.2f}</b>\n"
-                f"💰 رصيد العميل الحالي: <b>${user['balance']:.2f}</b>"
+                f"💰 رصيد العميل الحالي: <b>${user['balance']:.4f}</b>"
             )
         except Exception as e:
             print(f"Admin order notify error: {e}", flush=True)
@@ -1027,7 +1109,7 @@ def accept_deposit(call):
         return
 
     user = get_user(deposit["user_id"])
-    user["balance"] = round(user["balance"] + deposit["amount"], 2)
+    user["balance"] = round(user["balance"] + deposit["amount"], 4)
     deposit["status"] = "approved"
 
     bot.answer_callback_query(call.id, "تم قبول الشحن")
@@ -1045,7 +1127,7 @@ def accept_deposit(call):
             deposit["user_id"],
             "✅ تم إضافة الرصيد إلى حسابك.\n"
             f"💵 المبلغ: ${deposit['amount']:.2f}\n"
-            f"💰 رصيدك الحالي: ${user['balance']:.2f}"
+            f"💰 رصيدك الحالي: ${user['balance']:.4f}"
         )
     except Exception as e:
         print(f"User notify error: {e}", flush=True)
@@ -1197,10 +1279,10 @@ def handle_admin_state_input(message):
             bot.reply_to(message, "❌ بيانات غير صحيحة.")
             return
         user = get_user(uid)
-        user["balance"] = round(user["balance"] + amt, 2)
-        bot.send_message(message.chat.id, f"✅ تمت إضافة ${amt:.2f} إلى <code>{uid}</code>. الرصيد: ${user['balance']:.2f}")
+        user["balance"] = round(user["balance"] + amt, 4)
+        bot.send_message(message.chat.id, f"✅ تمت إضافة ${amt:.2f} إلى <code>{uid}</code>. الرصيد: ${user['balance']:.4f}")
         try:
-            bot.send_message(uid, f"🎉 تم إضافة ${amt:.2f} إلى حسابك.\n💰 رصيدك الحالي: ${user['balance']:.2f}")
+            bot.send_message(uid, f"🎉 تم إضافة ${amt:.2f} إلى حسابك.\n💰 رصيدك الحالي: ${user['balance']:.4f}")
         except Exception:
             pass
 
@@ -1220,8 +1302,8 @@ def handle_admin_state_input(message):
         if user["balance"] < amt:
             bot.reply_to(message, "❌ رصيد المستخدم أقل من المبلغ.")
             return
-        user["balance"] = round(user["balance"] - amt, 2)
-        bot.send_message(message.chat.id, f"✅ تم خصم ${amt:.2f} من <code>{uid}</code>. المتبقي: ${user['balance']:.2f}")
+        user["balance"] = round(user["balance"] - amt, 4)
+        bot.send_message(message.chat.id, f"✅ تم خصم ${amt:.2f} من <code>{uid}</code>. المتبقي: ${user['balance']:.4f}")
 
     elif action == "broadcast":
         sent, failed = 0, 0
@@ -1246,7 +1328,8 @@ def handle_admin_state_input(message):
             message.chat.id,
             f"👤 <b>بيانات المستخدم</b>\n"
             f"🆔 ID: <code>{uid}</code>\n"
-            f"💰 الرصيد: <b>${user['balance']:.2f}</b>\n"
+            f"💰 الرصيد: <b>${user['balance']:.4f}</b>\n"
+            f"👥 الإحالات: <b>{user.get('referrals_count', 0)}</b>\n"
             f"📌 الحالة: {status}"
         )
 
@@ -1306,7 +1389,7 @@ def bot_statistics(message):
         f"👥 إجمالي المستخدمين: <b>{total_users}</b>\n"
         f"🟢 النشطون: <b>{active_users}</b>\n"
         f"🚫 المحظورون: <b>{banned_users}</b>\n"
-        f"💰 أرصدة المستخدمين: <b>${total_balance:.2f}</b>\n"
+        f"💰 أرصدة المستخدمين: <b>${total_balance:.4f}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"⏳ شحن معلق: <b>{pending_count}</b>\n"
         f"✅ شحن مقبول: <b>{approved_count}</b>\n"
